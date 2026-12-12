@@ -5,8 +5,11 @@ The shop/database remain on the Russian VPS. `TELEGRAM_PROXY_URL` is read only b
 the order worker. It is **not** HTTP_PROXY/HTTPS_PROXY and never changes global
 fetch or the route used by other integrations.
 
-The relay on 132.243.234.163 accepts only source 92.63.101.127 and only the exact
-CONNECT destination `api.telegram.org:443`. There is no general forward proxy,
+During migration the relay on 132.243.234.163 accepts only the old shop source
+92.63.101.127 and the new source 95.181.212.53, and only the exact CONNECT
+destination `api.telegram.org:443`. Once the old server has stopped handling
+orders, remove 92.63.101.127 from `SHOP_SOURCE_IPS` in both configurations and
+the default in `relay.py`. There is no general forward proxy,
 Bot API token, Telegram account configuration or database on the relay. Telegram
 TLS is verified end-to-end on the shop VPS. The relay never decrypts or logs bot
 URLs, messages or tokens. Order messages contain only the existing opaque,

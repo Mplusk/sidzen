@@ -1,6 +1,6 @@
 # Russian VPS deployment
 
-The shop is hosted on `92.63.101.127`. The authoritative DNS A records for
+The shop is hosted on `95.181.212.53`. The authoritative DNS A records for
 `sidzen.shop`, `www.sidzen.shop`, `сидзэн.рф` and `www.сидзэн.рф` must point to this address. The Russian-domain aliases redirect to `sidzen.shop`.
 Leave other
 domains and mail records unchanged.
@@ -10,13 +10,13 @@ Docker and daily shop backups without changing SSH authentication or removing
 ISPmanager. Authorize a deployment SSH key separately. Keep secrets only in
 `/opt/3dprinta/shared/.env.production`, with mode `0600`.
 
-The existing ISPmanager Nginx keeps port 80. Install
+On a host that actually uses ISPmanager, its Nginx keeps port 80. Install
 `deploy/nginx/ispmanager-shop.conf` into `/etc/nginx/conf.d/`, validate the Nginx
 configuration and reload it. Copy `deploy/compose-ispmanager.yaml` to
 `/opt/3dprinta/shared/compose.override.yaml`. This routes shop HTTP through
 loopback port 8080; Caddy terminates public HTTPS on port 443. The deployment
 script retains this host-specific overlay for every release and rollback.
-For this specific ISPmanager host, the release script also installs the separate
+Only for an ISPmanager host with this layout, the release script also installs the separate
 `deploy/nginx/ispmanager-sidzen-idn.conf` route with an Nginx validation and
 reload; an existing independently changed alias route is not overwritten.
 
@@ -57,9 +57,11 @@ To enable Yandex Disk uploads, install `age` and `rclone` and configure
 `/opt/3dprinta/shared/backup` with mode `0700`. Store the authorized `rclone`
 configuration as `yandex-rclone.conf` with mode `0600` and a remote named
 `sidzen-backup`. `remote-path` contains that remote and the dedicated backup
-folder. `age.recipient` contains the public encryption key. Keep the private
-recovery key outside the VPS and Yandex Disk. The job uploads only the encrypted
-archive, checks the uploaded hash, and rotates its own old backups in the folder.
+folder. `age.recipient` contains the public encryption key. For the administrator
+restore control, `restore.agekey` is stored in this directory with mode `0600`
+and root ownership; keep a separate recovery copy outside the VPS and Yandex
+Disk. The job uploads only the encrypted archive, checks the uploaded hash, and
+rotates its own old backups in the folder.
 
 To recover, decrypt with `age --decrypt -i RECOVERY_KEY ARCHIVE.tar.age`, extract
 the tar into an empty directory, and run `sha256sum --check SHA256SUMS` there.

@@ -1,8 +1,15 @@
 """Opaque TLS tunnel, not a Bot API server. No tokens or request bodies logged."""
 import asyncio
+import ipaddress
 import os
 
-ALLOWED_IP = os.environ.get("SHOP_SOURCE_IP", "92.63.101.127")
+ALLOWED_IPS = frozenset(
+    str(ipaddress.ip_address(address.strip()))
+    for address in os.environ.get(
+        "SHOP_SOURCE_IPS", os.environ.get("SHOP_SOURCE_IP", "92.63.101.127,95.181.212.53")
+    ).split(",")
+    if address.strip()
+)
 LISTEN_IP = os.environ.get("RELAY_LISTEN_IP", "127.0.0.1")
 PORT = int(os.environ.get("RELAY_PORT", "18443"))
 MAX_CONNECTIONS = 16
@@ -10,7 +17,7 @@ active = 0
 
 
 def permitted(peer, request):
-    return peer == ALLOWED_IP and request == b"CONNECT api.telegram.org:443 HTTP/1.1"
+    return peer in ALLOWED_IPS and request == b"CONNECT api.telegram.org:443 HTTP/1.1"
 
 
 async def pump(reader, writer):
@@ -29,7 +36,7 @@ async def handle(reader, writer):
     counted = False
     try:
         peer = writer.get_extra_info("peername")[0]
-        if peer != ALLOWED_IP or active >= MAX_CONNECTIONS:
+        if peer not in ALLOWED_IPS or active >= MAX_CONNECTIONS:
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
