@@ -6,7 +6,7 @@ import os
 ALLOWED_IPS = frozenset(
     str(ipaddress.ip_address(address.strip()))
     for address in os.environ.get(
-        "SHOP_SOURCE_IPS", os.environ.get("SHOP_SOURCE_IP", "92.63.101.127,95.181.212.53")
+        "SHOP_SOURCE_IPS", os.environ.get("SHOP_SOURCE_IP", "95.181.212.53")
     ).split(",")
     if address.strip()
 )

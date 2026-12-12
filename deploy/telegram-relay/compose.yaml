@@ -6,8 +6,7 @@ services:
     # Retain the real source IP and the existing host firewall behavior.
     network_mode: host
     environment:
-      # Temporary overlap while DNS and order handling move between VPSes.
-      SHOP_SOURCE_IPS: 92.63.101.127,95.181.212.53
+      SHOP_SOURCE_IPS: 95.181.212.53
       RELAY_LISTEN_IP: ${RELAY_LISTEN_IP:?Relay bind address is required}
       RELAY_PORT: "18443"
     read_only: true

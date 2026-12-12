@@ -68,7 +68,9 @@ unset registry_token
 pull_image() {
   local reference="$1" attempt
   for attempt in 1 2 3; do
-    if timeout --kill-after=10s 210s docker --config "$registry_auth" pull "$reference" < /dev/null; then
+    # The target VPS may receive large GHCR layers slowly. Keep the existing
+    # store running while a verified image has enough time to finish loading.
+    if timeout --kill-after=10s 900s docker --config "$registry_auth" pull "$reference" < /dev/null; then
       return 0
     fi
     printf 'Registry pull attempt %s failed for %s.\n' "$attempt" "$reference" >&2

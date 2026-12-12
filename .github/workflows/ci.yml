@@ -208,7 +208,7 @@ jobs:
     # A freshly migrated repository must not deploy before its SSH secrets are set.
     if: ${{ vars.PRODUCTION_DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -282,7 +282,7 @@ jobs:
           unset REGISTRY_TOKEN
           [[ "$started" == true ]] || exit 1
 
-          deadline=$((SECONDS + 1440))
+          deadline=$((SECONDS + 3300))
           while ((SECONDS < deadline)); do
             if state="$(timeout --kill-after=5s 25s ssh "${ssh_options[@]}" "$target" "$release status '$run'" < /dev/null)"; then
               case "$state" in
