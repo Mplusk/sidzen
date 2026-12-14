@@ -28,6 +28,7 @@ const (
 	keyFile       = "/run/secrets/bouncer_key_sidzen"
 	inspectLimit  = 2 << 20
 	checkLimit    = 16
+	assetLimit    = 32
 	engineTimeout = 240 * time.Millisecond
 	statsAddr     = "127.0.0.1:9090"
 )
@@ -46,6 +47,7 @@ type gateway struct {
 	client            *http.Client
 	origin            *httputil.ReverseProxy
 	slots             chan struct{}
+	assets            chan struct{}
 	count             counters
 	limits            *limiter
 	started           time.Time
@@ -57,12 +59,13 @@ func newGateway(mode, key, engine, app string) *gateway {
 	g := &gateway{
 		limits: newLimiter(), started: time.Now(),
 		mode: mode, key: key, engine: engine, slots: make(chan struct{}, checkLimit),
+		assets: make(chan struct{}, assetLimit),
 		client: &http.Client{
 			Timeout: engineTimeout,
 			// Never follow a redirect with the private API key or the customer's request.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
-				DisableCompression: true, MaxIdleConnsPerHost: checkLimit,
+				DisableCompression: true, MaxIdleConnsPerHost: checkLimit + assetLimit,
 				IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10,
 			},
 		},
@@ -204,9 +207,19 @@ func inspectionBody(r *http.Request) ([]byte, bool, error) {
 }
 
 func (g *gateway) inspect(r *http.Request) (bool, bool, error) {
+	// Browsers load whole bundles in parallel. Keep the bounded upload
+	// pool available for customer actions. Both pools run the same rules.
+	slots := g.slots
+	if (r.Method == "GET" || r.Method == "HEAD") && r.ContentLength == 0 &&
+		len(r.TransferEncoding) == 0 && (r.Body == nil || r.Body == http.NoBody) {
+		switch routeForLimit(r) {
+		case staticRoute, imagesRoute, mapsRoute:
+			slots = g.assets
+		}
+	}
 	select {
-	case g.slots <- struct{}{}:
-		defer func() { <-g.slots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		g.count.saturated.Add(1)
 		return false, false, nil

@@ -25,6 +25,7 @@ services:
       GOMEMLIMIT: 480MiB
   engine:
     <<: *crowdsec
+    cpus: 1.5
     networks: [inspection]
     restart: unless-stopped
     entrypoint: [crowdsec]

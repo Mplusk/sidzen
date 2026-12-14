@@ -1,5 +1,6 @@
 source: appsec
 name: sidzen
+routines: 2
 listen_addr: 0.0.0.0:7422
 appsec_configs:
   - local/sidzen
@@ -8,6 +9,7 @@ labels:
 ---
 source: appsec
 name: sidzen-crs
+routines: 2
 listen_addr: 0.0.0.0:7423
 appsec_configs:
   - local/sidzen-crs

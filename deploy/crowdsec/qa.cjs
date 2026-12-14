@@ -112,7 +112,7 @@ function multipart(size) {
 }
 
 async function run() {
-  assert(["monitor", "enforce", "failopen", "limits"].includes(phase), "invalid QA phase");
+  assert(["monitor", "enforce", "failopen", "limits", "assets"].includes(phase), "invalid QA phase");
   const local = id => request("127.0.0.1", id, control);
   const { instance } = await local(randomUUID());
   assert(instance, "run inside the mock container");
@@ -156,6 +156,11 @@ async function run() {
 
   // Confirm the exact mock identity before sending any synthetic POSTs.
   await check("home", "/");
+  if (phase === "assets") {
+    const batch = Array.from({ length: 24 }, (_, i) => check("asset", "/_next/static/chunks/qa-" + i + ".js"));
+    await Promise.all([...batch, check("cart during page load", "/cart/")]);
+    return;
+  }
   if (phase === "limits") {
     // Test only against this private mock. No login data, no real account.
     let hit = false;

@@ -78,3 +78,28 @@ func TestLimitsBeforeInspection(t *testing.T) {
 		t.Fatal("scanner block or callback policy")
 	}
 }
+
+func TestIndependentAssetCapacity(t *testing.T) {
+	var inspected atomic.Int32
+	g := testGateway(t, "enforce", func(w http.ResponseWriter, _ *http.Request) {
+		inspected.Add(1)
+		w.WriteHeader(200)
+	}, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	for range cap(g.assets) {
+		g.assets <- struct{}{}
+	}
+	send(g, request("GET", "/_next/static/demo.js", nil))
+	send(g, request("GET", "/_next/image?url=demo", nil))
+	send(g, request("GET", "/api/maps/tiles/demo", nil))
+	send(g, request("POST", "/checkout/", strings.NewReader("demo")))
+	send(g, request("GET", "/_next/static/demo.js", strings.NewReader("demo")))
+	send(g, request("GET", "/cart/", nil))
+	if g.count.saturated.Load() != 3 || inspected.Load() != 3 {
+		t.Fatal("asset capacity must not affect customer actions")
+	}
+	<-g.assets
+	send(g, request("GET", "/_next/static/demo.js", nil))
+	if inspected.Load() != 4 {
+		t.Fatal("assets must still reach AppSec")
+	}
+}
