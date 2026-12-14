@@ -210,7 +210,8 @@ cat /opt/3dprinta/shared/security/stats.json
 включает `crsBlocked`. Отказы по лимитам и временным блокировкам учитываются
 отдельно. Рост `engineErrors`, `timeouts` или `saturated` означает снижение
 покрытия. В локальном выводе `/gateway stats` доступны также `header_only`,
-`crsLimited` и `crsChecked`. Нулевые значения при `offline` могут означать
+`crsLimited`, `crsChecked` и `client_canceled`. Отмены клиентом во время
+проверки учитываются отдельно от сбоев движка. Нулевые значения при `offline` могут означать
 ошибку экспорта.
 
 Worker проверяет данные не чаще раза в 30 секунд. Уведомления поступают

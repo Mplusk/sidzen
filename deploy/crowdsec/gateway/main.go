@@ -34,6 +34,7 @@ const (
 )
 
 type counters struct {
+	clientCanceled                                  atomic.Uint64
 	requests, allowed, blocked, observed, callbacks atomic.Uint64
 	headerOnly, saturated, engineErrors, timeouts   atomic.Uint64
 	badRequests, upstreamErrors                     atomic.Uint64
@@ -85,7 +86,11 @@ func newGateway(mode, key, engine, app string) *gateway {
 			IdleConnTimeout:       60 * time.Second,
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				g.count.clientCanceled.Add(1)
+				return
+			}
 			g.count.upstreamErrors.Add(1)
 			reject(w, http.StatusBadGateway)
 		},
@@ -152,6 +157,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.count.callbacks.Add(1)
 	}
 	ban, crs, err := g.inspect(r)
+	if errors.Is(r.Context().Err(), context.Canceled) {
+		// Browser navigation may cancel a burst of in-flight assets. Do not
+		// forward abandoned requests or mistake them for an AppSec outage.
+		g.count.clientCanceled.Add(1)
+		return
+	}
 	if err != nil {
 		// Incomplete client data must never become a valid, truncated origin request.
 		g.count.badRequests.Add(1)
@@ -232,7 +243,8 @@ func (g *gateway) inspect(r *http.Request) (bool, bool, error) {
 		g.count.headerOnly.Add(1)
 	}
 	// Both policies share one inspection deadline, excluding upload time.
-	ctx, cancel := context.WithTimeout(r.Context(), engineTimeout)
+	parent := r.Context()
+	ctx, cancel := context.WithTimeout(parent, engineTimeout)
 	defer cancel()
 	r = r.WithContext(ctx)
 	ban, err := g.decision(r, g.engine, data, large)
@@ -257,6 +269,9 @@ func (g *gateway) inspect(r *http.Request) (bool, bool, error) {
 		}
 	}
 	if err != nil {
+		if errors.Is(parent.Err(), context.Canceled) {
+			return false, false, nil
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			g.count.timeouts.Add(1)
 		} else {
@@ -360,6 +375,7 @@ func (g *gateway) stats(w http.ResponseWriter, r *http.Request) {
 		"header_only": c.headerOnly.Load(), "saturated": c.saturated.Load(),
 		"engine_errors": c.engineErrors.Load(), "timeouts": c.timeouts.Load(),
 		"bad_requests": c.badRequests.Load(), "upstream_errors": c.upstreamErrors.Load(),
+		"client_canceled": c.clientCanceled.Load(),
 	})
 }
 

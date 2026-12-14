@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,20 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestCanceledNavigationIsNotAnOutage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := testGateway(t, "enforce", func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		w.WriteHeader(200)
+	}, func(http.ResponseWriter, *http.Request) { t.Error("abandoned request reached shop") })
+	send(g, request("GET", "/_next/static/demo.js", nil).WithContext(ctx))
+	if g.count.engineErrors.Load() != 0 || g.count.upstreamErrors.Load() != 0 ||
+		g.count.timeouts.Load() != 0 || g.count.clientCanceled.Load() != 1 {
+		t.Fatal("canceled navigation counted as infrastructure failure")
+	}
+}
 
 func TestCRSRollout(t *testing.T) {
 	var calls atomic.Int32
