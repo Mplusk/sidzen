@@ -1,10 +1,17 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { CategoryAiConfig } from "./config";
+import { parseRetryAfterMs, retryDelayMs } from "@/lib/retry-policy";
 
 const API = "https://api.deepseek.com";
 export class CategoryAiError extends Error {
-  constructor(readonly code: "credentials" | "rate" | "transport" | "response" | "provider" | "catalog" | "no-category", readonly retryable = false) { super(code); }
+  constructor(readonly code: "credentials" | "rate" | "transport" | "response" | "provider" | "catalog" | "no-category", readonly retryable = false, readonly retryAfterMs?: number) { super(code); }
+}
+// Both inference queues can restart a job for new content without changing
+// createdAt. Budget each generation by its attempt count, not the age of the row.
+export function deepSeekRetryDelay(attempt: number, retryAfterMs?: number) {
+  const maxDelayMs = 15 * 60_000;
+  return retryDelayMs({ attempt, maxAttempts: 3, baseMs: 30_000, maxDelayMs, remainingMs: (3 - attempt) * maxDelayMs + 1, retryAfterMs });
 }
 export function categoryNameKey(name: string) {
   return name.normalize("NFKC").toLocaleLowerCase("ru").replace(/ё/g, "е").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -29,9 +36,12 @@ async function api(config: Pick<CategoryAiConfig, "apiKey">, path: "/models" | "
   try {
     response = await transport(API + path, { method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), redirect: "error", cache: "no-store", signal: AbortSignal.timeout(25_000) });
   } catch { throw new CategoryAiError("transport", true); }
-  if (response.status === 401 || response.status === 403) throw new CategoryAiError("credentials");
-  if (response.status === 429) throw new CategoryAiError("rate", true);
-  if (!response.ok) throw new CategoryAiError("provider", response.status >= 500);
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401 || response.status === 403) throw new CategoryAiError("credentials");
+    const limited = response.status === 429;
+    throw new CategoryAiError(limited ? "rate" : "provider", limited || response.status >= 500, parseRetryAfterMs(response.headers.get("retry-after")));
+  }
   // Bound even malformed responses; provider messages are not logged or shown.
   const reader = response.body?.getReader();
   if (!reader) throw new CategoryAiError("response");

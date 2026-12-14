@@ -3,6 +3,7 @@ import { telegramFetch } from "./transport";
 import { destinationCity } from "@/lib/delivery/destination-city";
 import { configurationText } from "@/lib/product-options";
 import { productColorFromSpecifications } from "@/lib/product-color";
+import { parseRetryAfterMs } from "@/lib/retry-policy";
 export class TelegramError extends Error {
   constructor(readonly code: "credentials" | "recipient" | "rate" | "provider" | "uncertain" | "response", readonly retryable = false, readonly delay = 30000) { super(code); }
 }
@@ -11,6 +12,14 @@ async function telegramApi(config: Pick<TelegramConfig, "token">, method: "getMe
   try {
     response = await transport(`https://api.telegram.org/bot${config.token}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10000) });
   } catch { throw method === "sendMessage" ? new TelegramError("uncertain") : new TelegramError("provider", method === "getChat"); }
+  const retryAfter = parseRetryAfterMs(response.headers.get("retry-after")) ?? 0;
+  if (response.status >= 500) {
+    await response.body?.cancel().catch(() => undefined);
+    // A gateway can fail after Telegram has accepted sendMessage. Never send
+    // again automatically unless the provider explicitly rejected the write.
+    if (method === "sendMessage") throw new TelegramError("uncertain");
+    throw new TelegramError("provider", method === "getChat", Math.max(30_000, retryAfter));
+  }
   const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let size = 0;
   try {
     if (!reader) throw new Error();
@@ -18,10 +27,19 @@ async function telegramApi(config: Pick<TelegramConfig, "token">, method: "getMe
     const data = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; result?: unknown; parameters?: { retry_after?: number } };
     if (response.status === 401) throw new TelegramError("credentials");
     if (response.status === 400 || response.status === 403) throw new TelegramError("recipient");
-    if (response.status === 429) throw new TelegramError("rate", true, Math.min(3600000, Math.max(30000, Number(data.parameters?.retry_after || 30) * 1000)));
-    if (!response.ok || data.ok !== true) throw new TelegramError("provider", response.status >= 500);
+    if (response.status === 429) {
+      if (method === "sendMessage" && data.ok !== false) throw new TelegramError("uncertain");
+      const seconds = data.parameters?.retry_after;
+      const bodyDelay = typeof seconds === "number" && seconds > 0 ? Math.ceil(seconds * 1000) : 0;
+      throw new TelegramError("rate", true, Math.max(30_000, retryAfter, bodyDelay));
+    }
+    if (!response.ok || data.ok !== true) throw new TelegramError("provider");
     return data.result;
-  } catch (error) { if (error instanceof TelegramError) throw error; throw new TelegramError(method === "sendMessage" ? "uncertain" : "response"); }
+  } catch (error) {
+    if (error instanceof TelegramError) throw error;
+    if (method === "getChat" && response.status === 429) throw new TelegramError("rate", true, Math.max(30_000, retryAfter));
+    throw new TelegramError(method === "sendMessage" ? "uncertain" : "response");
+  }
 }
 export async function verifyTelegram(config: TelegramConfig, transport: typeof fetch = telegramFetch) {
   await telegramApi(config, "getMe", {}, transport);

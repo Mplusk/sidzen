@@ -1,10 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { writeDiagnostic } from "@/lib/diagnostics";
+import { retryDelayMs } from "@/lib/retry-policy";
 import { getTelegramConfig } from "./config";
 import { sendTelegram, telegramOrderText, telegramPrivateOrderText, telegramOrderStatusText, telegramChatType, TelegramError } from "./client";
 import { queueTelegramCancellation } from "./status";
 import { telegramFetch } from "./transport";
+
+const retryWindowMs = 4 * 60 * 60_000;
+const maxAttempts = 5;
+function retriesExpired(job: { attempts: number; createdAt: Date }) {
+  // First sends (including an explicitly confirmed manual retry) are still
+  // allowed after downtime. Only automatic retries have an age limit.
+  return job.attempts >= maxAttempts || (job.attempts > 0 && job.createdAt.getTime() + retryWindowMs <= Date.now());
+}
+
+function failureState(error: TelegramError, job: { attempts: number; createdAt: Date }) {
+  const now = Date.now();
+  const delay = error.retryable && (error.code === "provider" || error.code === "rate")
+    ? retryDelayMs({
+      attempt: job.attempts, maxAttempts, baseMs: 30_000, maxDelayMs: 60 * 60_000,
+      remainingMs: job.createdAt.getTime() + retryWindowMs - now, retryAfterMs: error.delay,
+    }) : null;
+  return {
+    status: delay !== null ? "PENDING" : error.code === "uncertain" ? "UNCERTAIN" : "FAILED",
+    errorCode: error.code, leaseToken: null, leaseUntil: null, availableAt: new Date(now + (delay ?? 0)),
+  };
+}
+
 export async function processTelegramOrder(transport: typeof fetch = telegramFetch) {
   const job = await prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(73412041)`;
@@ -12,6 +35,10 @@ export async function processTelegramOrder(transport: typeof fetch = telegramFet
     await tx.telegramOrderJob.updateMany({ where: { status: "RUNNING", leaseUntil: { lte: new Date() } }, data: { status: "UNCERTAIN", errorCode: "uncertain", leaseToken: null, leaseUntil: null } });
     const row = await tx.telegramOrderJob.findFirst({ where: { status: "PENDING", availableAt: { lte: new Date() } }, orderBy: { availableAt: "asc" } });
     if (!row) return null;
+    if (retriesExpired(row)) {
+      await tx.telegramOrderJob.update({ where: { orderId: row.orderId }, data: { status: "FAILED" } });
+      return null;
+    }
     return tx.telegramOrderJob.update({ where: { orderId: row.orderId }, data: { status: "RUNNING", attempts: { increment: 1 }, leaseToken: randomUUID(), leaseUntil: new Date(Date.now() + 60000) } });
   });
   if (!job) return;
@@ -36,8 +63,7 @@ export async function processTelegramOrder(transport: typeof fetch = telegramFet
     await writeDiagnostic("telegram.sent");
   } catch (error) {
     const safe = error instanceof TelegramError ? error : new TelegramError("response");
-    const retry = safe.retryable && job.attempts < 5;
-    await prisma.telegramOrderJob.updateMany({ where, data: { status: retry ? "PENDING" : safe.code === "uncertain" ? "UNCERTAIN" : "FAILED", errorCode: safe.code, leaseToken: null, leaseUntil: null, availableAt: new Date(Date.now() + safe.delay * job.attempts) } });
+    await prisma.telegramOrderJob.updateMany({ where, data: failureState(safe, job) });
     await writeDiagnostic("telegram.failed", { reason: safe.code === "uncertain" ? "uncertain-submission" : safe.code });
   }
 }
@@ -49,6 +75,10 @@ export async function processTelegramStatus(transport: typeof fetch = telegramFe
     await tx.telegramOrderStatusJob.updateMany({ where: { status: "RUNNING", leaseUntil: { lte: new Date() } }, data: { status: "UNCERTAIN", errorCode: "uncertain", leaseToken: null, leaseUntil: null } });
     const row = await tx.telegramOrderStatusJob.findFirst({ where: { status: "PENDING", availableAt: { lte: new Date() } }, orderBy: { availableAt: "asc" } });
     if (!row) return null;
+    if (retriesExpired(row)) {
+      await tx.telegramOrderStatusJob.update({ where: { id: row.id }, data: { status: "FAILED" } });
+      return null;
+    }
     const original = await tx.telegramOrderJob.findUnique({ where: { orderId: row.orderId }, select: { status: true } });
     const canceled = row.kind === "LATE_PAYMENT" ? await tx.telegramOrderStatusJob.findUnique({ where: { orderId_kind: { orderId: row.orderId, kind: "CANCELED" } }, select: { status: true } }) : null;
     if ((original && ["PENDING", "RUNNING"].includes(original.status)) || (canceled && ["PENDING", "RUNNING"].includes(canceled.status))) {
@@ -75,8 +105,7 @@ export async function processTelegramStatus(transport: typeof fetch = telegramFe
     await writeDiagnostic("telegram.sent");
   } catch (error) {
     const safe = error instanceof TelegramError ? error : new TelegramError("response");
-    const retry = safe.retryable && job.attempts < 5;
-    await prisma.telegramOrderStatusJob.updateMany({ where, data: { status: retry ? "PENDING" : safe.code === "uncertain" ? "UNCERTAIN" : "FAILED", errorCode: safe.code, leaseToken: null, leaseUntil: null, availableAt: new Date(Date.now() + safe.delay * job.attempts) } });
+    await prisma.telegramOrderStatusJob.updateMany({ where, data: failureState(safe, job) });
     await writeDiagnostic("telegram.failed", { reason: safe.code === "uncertain" ? "uncertain-submission" : safe.code });
   }
 }

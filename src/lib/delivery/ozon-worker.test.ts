@@ -10,6 +10,7 @@ vi.mock("./ozon-client", async importOriginal => {
   return { ...original, OzonDeliveryClient: class { json = mocks.json; call = mocks.call; } };
 });
 import { cancelOzonJob, ozonCreateBody, processOzonJob, refreshOzonJob } from "./ozon-worker";
+import { OzonDeliveryError } from "./ozon-client";
 
 it("preserves the quoted declared value in the shipment body", () => {
   const posting = { request_id: 1, shipment_method_id: 7, cutoff_at: "2030-01-01T12:00:00Z", declared_value: { amount: "3500.00", currency_code: "RUB" }, dimensions: { weight_g: 500, length_mm: 300, width_mm: 200, height_mm: 200 } };
@@ -43,6 +44,21 @@ describe("Ozon delivery outbox", () => {
     expect(mocks.json).toHaveBeenLastCalledWith("/v1/order/create", job.request, { "Idempotency-Key": job.idempotencyKey });
     expect(mocks.claim).toHaveBeenLastCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "CREATED" }) }));
     expect(mocks.shipment).toHaveBeenCalledWith({ where: { id: job.shipmentId }, data: { tracking: "p1, p2" } });
+  });
+  it("honours Retry-After, moves the last failure to review and prevents a sixth automatic send", async () => {
+    const job = fixture(); mocks.find.mockResolvedValue(job);
+    mocks.json.mockRejectedValue(new OzonDeliveryError("rate", false, 120_000));
+    const now = Date.now();
+    await processOzonJob();
+    expect(mocks.claim.mock.calls[1][0].data.nextAttemptAt.getTime()).toBeGreaterThanOrEqual(now + 120_000);
+    job.attempts = 4;
+    await processOzonJob();
+    expect(mocks.claim.mock.calls[4][0].data).toEqual({ status: "REVIEW" });
+    job.attempts = 5;
+    await processOzonJob();
+    expect(mocks.json).toHaveBeenCalledTimes(2);
+    expect(mocks.json.mock.calls[0]).toEqual(mocks.json.mock.calls[1]);
+    expect(mocks.claim.mock.calls.at(-1)?.[0].data.status).toBe("REVIEW");
   });
   it("does not send unpaid orders, despite a manual button press", async () => {
     const job = fixture(); job.shipment.order.payment!.status = "PENDING"; mocks.find.mockResolvedValue(job);

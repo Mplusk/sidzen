@@ -60,13 +60,21 @@ def switch(enable):
     mounts = json.loads(run("docker", "inspect", "-f", "{{json .Mounts}}", PROXY))
     paths = {v["Destination"]: Path(v["Source"]) for v in mounts}
     base = paths.get("/etc/caddy/base/Caddyfile", paths.get("/etc/caddy/Caddyfile"))
-    check(base == (ROOT / "current/deploy/caddy/Caddyfile").resolve(), "Unexpected active release")
+    current = (ROOT / "current/deploy/caddy/Caddyfile").resolve()
+    check(base == current or (base.is_relative_to(ROOT / "releases") and
+          base.parts[-3:] == ("deploy", "caddy", "Caddyfile") and
+          base.read_bytes() == current.read_bytes()), "Unexpected active release")
     rules = paths["/config"] / "sidzen-waf"
     rules.mkdir(mode=0o755, exist_ok=True)
     target = rules / "active.caddy"
+    signals = rules / "signals"
+    signals.mkdir(mode=0o755, exist_ok=True)
+    blocked = signals / "blocked.caddy"
+    check(not any(p != blocked for p in signals.glob("*.caddy")), "Unexpected signal rule")
     check(not any(p != target for p in rules.glob("*.caddy")), "Unexpected SIDZEN rule")
     original = base.read_bytes()
     previous = target.read_bytes() if target.exists() else None
+    previous_blocked = blocked.read_bytes() if blocked.exists() else None
     check(original.count(DIRECT) == 1 and original.startswith(b"sidzen.shop {\n"),
           "Unexpected Caddyfile, no changes made")
     check(json.loads(caddy("adapt")) == live(), "Running proxy differs from disk, refusing to reload")
@@ -81,14 +89,19 @@ def switch(enable):
     (backup / "Caddyfile").write_bytes(original)
     if previous is not None:
         (backup / "active.caddy").write_bytes(previous)
+    if previous_blocked is not None:
+        (backup / "blocked.caddy").write_bytes(previous_blocked)
     print("Snapshot", backup, flush=True)
     try:
         # A single-file Docker bind mount must keep its inode.
         if enable and IMPORT not in original:
             base.write_bytes(original.replace(DIRECT, IMPORT + DIRECT))
         write_rule(target, (HERE / "active.caddy").read_bytes() if enable else None)
+        write_rule(blocked, (HERE / "signals.caddy").read_bytes() if enable else None)
         caddy("validate")
         candidate = json.loads(caddy("adapt"))
+        if enable:
+            check("sidzen-waf-gateway:8081" in json.dumps(candidate), "Missing scanner integration")
         caddy("reload")
         check(live() == candidate, "Reload did not apply")
         if enable:
@@ -106,6 +119,7 @@ def switch(enable):
         if base.read_bytes() != original:
             base.write_bytes(original)
         write_rule(target, previous)
+        write_rule(blocked, previous_blocked)
         caddy("validate")
         caddy("reload")
         raise

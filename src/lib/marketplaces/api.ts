@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parseRetryAfterMs, retryDelayMs } from "@/lib/retry-policy";
 import { snapshotSchema, type Connection, type Provider, type Snapshot } from "./model";
 import { ozonAttributesSchema, ozonAttributeDictionarySchema, ozonSpecifications, type OzonAttributeCache } from "./ozon-attributes";
 import { ozonMeasurements } from "./ozon-measurements";
@@ -48,31 +49,51 @@ export async function boundedBytes(response: Response, maximum: number) {
   return Buffer.concat(parts);
 }
 
+// The seller APIs use POST for catalog reads. A new endpoint must be explicitly
+// classified before it can inherit retries, including on an ambiguous timeout.
+const readOnlyPosts = new Set([
+  "https://api-seller.ozon.ru/v3/product/list",
+  "https://api-seller.ozon.ru/v3/product/info/list",
+  "https://api-seller.ozon.ru/v4/product/info/attributes",
+  "https://api-seller.ozon.ru/v5/product/info/prices",
+  "https://api-seller.ozon.ru/v1/description-category/attribute",
+  "https://content-api.wildberries.ru/content/v2/get/cards/list",
+]);
+const readBudgetMs = 45_000;
+
 export async function apiJson(url: string, connection: Connection, method: "GET" | "POST", body?: unknown, transport: Transport = fetch) {
   // Endpoints are constants supplied by the adapters, never administrator URLs.
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const endpoint = new URL(url);
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.port || !["api-seller.ozon.ru", "content-api.wildberries.ru", "discounts-prices-api.wildberries.ru", "common-api.wildberries.ru"].includes(endpoint.hostname)) throw new MarketplaceError("format");
-  if (new URL(url).hostname === "api-seller.ozon.ru") {
+  if (endpoint.hostname === "api-seller.ozon.ru") {
     headers["Client-Id"] = connection.clientId; headers["Api-Key"] = connection.secret;
   } else headers.Authorization = connection.secret;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let response: Response;
-    try { response = await transport(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error", cache: "no-store", signal: AbortSignal.timeout(20_000) }); }
-    catch { throw new MarketplaceError("remote"); }
-    if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new MarketplaceError("auth"); }
-    if (response.status === 429) {
-      await response.body?.cancel();
-      if (attempt === 2) throw new MarketplaceError("rate");
-      const seconds = Math.min(15, Math.max(1, Number(response.headers.get("retry-after")) || (attempt + 1) * 3));
-      await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
-      continue;
+  const readOnly = method === "GET" || readOnlyPosts.has(endpoint.href);
+  const deadline = Date.now() + readBudgetMs;
+  const payload = JSON.stringify(body);
+  for (let attempt = 1; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new MarketplaceError("remote");
+    let response: Response | undefined;
+    try { response = await transport(url, { method, headers, body: payload, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(Math.min(20_000, remaining)) }); }
+    catch { /* No response. Retry only allowlisted reads. */ }
+    if (response?.ok) {
+      try { return JSON.parse((await boundedBytes(response, 20 * 1024 * 1024)).toString("utf8")) as unknown; }
+      catch { throw new MarketplaceError("format"); }
     }
-    if (!response.ok) { await response.body?.cancel(); throw new MarketplaceError("remote"); }
-    try { return JSON.parse((await boundedBytes(response, 20 * 1024 * 1024)).toString("utf8")) as unknown; }
-    catch { throw new MarketplaceError("format"); }
+    await response?.body?.cancel().catch(() => undefined);
+    if (response?.status === 401 || response?.status === 403) throw new MarketplaceError("auth");
+    const rate = response?.status === 429;
+    if (!readOnly || (response && !rate && ![502, 503, 504].includes(response.status))) throw new MarketplaceError(rate ? "rate" : "remote");
+    const delay = retryDelayMs({
+      attempt, maxAttempts: 3, baseMs: rate ? 3000 : 500, maxDelayMs: readBudgetMs,
+      remainingMs: deadline - Date.now(), retryAfterMs: parseRetryAfterMs(response?.headers.get("retry-after")),
+    });
+    if (delay === null) throw new MarketplaceError(rate ? "rate" : "remote");
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (Date.now() >= deadline) throw new MarketplaceError(rate ? "rate" : "remote");
   }
-  throw new MarketplaceError("rate");
 }
 
 export async function fetchWbPrices(connection: Connection, transport: Transport = fetch) {

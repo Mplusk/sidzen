@@ -4,6 +4,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { operatorReady } from "@/lib/privacy";
 import { writeDiagnostic } from "@/lib/diagnostics";
+import { retryDelayMs } from "@/lib/retry-policy";
 import { getOzonDeliveryConfig } from "./ozon-config";
 import { checkoutRequestSchema, OzonDeliveryClient, OzonDeliveryError, positiveId } from "./ozon-client";
 
@@ -13,6 +14,7 @@ const createdSchema = z.object({ order_number: z.string().min(1), postings: z.ar
 const creationEnvelope = z.object({ order_number: z.string().min(1), postings: z.array(z.unknown()) });
 const statusesSchema = z.object({ postings: z.array(z.object({ posting_number: z.string(), status: z.string(), status_changed_at: z.iso.datetime() })) });
 export const paidOrderStatuses = ["PAID", "QUEUED", "PRINTING", "POST_PROCESSING", "PACKED", "SHIPPED", "DELIVERED"] as const;
+const maxCreateAttempts = 5;
 
 export async function syncOzonPointsPage() {
   const sync = await prisma.ozonDeliverySync.findFirst({ where: { status: { in: ["PENDING", "RUNNING"] }, ...unlocked() } });
@@ -68,8 +70,17 @@ export async function processOzonJob(id?: string) {
   const job = await prisma.ozonDeliveryJob.findFirst({ where: { cancelRequestedAt: null, shipment: { order: { deletedAt: null, stockReviewRequired: false, OR: [{ kind: "APPLICATION", status: { notIn: ["CANCELED", "REFUNDED"] } }, { kind: "ORDER", ...(!id ? { OR: [{ payment: { status: "PAID" } }, { status: { in: [...paidOrderStatuses] } }] } : {}) }] } }, ...(id ? { id } : { nextAttemptAt: { lte: new Date() } }), status: eligibleStatus, ...unlocked() }, include: { shipment: { include: { order: { include: { payment: true } } } } }, orderBy: { nextAttemptAt: "asc" } });
   if (!job) return false;
   if (job.shipment.order.payment?.provider === "yookassa-online" && job.shipment.order.payment.status !== "PAID") return false;
+  // Covers a lost worker lease after the final attempt, and older queued jobs.
+  // Explicit admin reconciliation still uses the original body and UUID.
+  if (!id && job.attempts >= maxCreateAttempts) {
+    await prisma.ozonDeliveryJob.updateMany({
+      where: { id: job.id, status: "PENDING", attempts: job.attempts, cancelRequestedAt: null, ...unlocked() },
+      data: { status: "REVIEW", lockToken: null, lockedUntil: null },
+    });
+    return true;
+  }
   const lockToken = randomUUID();
-  if (!(await prisma.ozonDeliveryJob.updateMany({ where: { id: job.id, cancelRequestedAt: null, shipment: { order: { deletedAt: null, stockReviewRequired: false } }, status: eligibleStatus, ...unlocked() }, data: { lockToken, lockedUntil: new Date(Date.now() + 120000), attempts: { increment: 1 } } })).count) return false;
+  if (!(await prisma.ozonDeliveryJob.updateMany({ where: { id: job.id, attempts: job.attempts, cancelRequestedAt: null, shipment: { order: { deletedAt: null, stockReviewRequired: false } }, status: eligibleStatus, ...unlocked() }, data: { lockToken, lockedUntil: new Date(Date.now() + 120000), attempts: { increment: 1 } } })).count) return false;
   try {
     if (["CANCELED", "REFUNDED"].includes(job.shipment.order.status)) {
       if (job.attempts > 0) throw new OzonDeliveryError("cancel-review");
@@ -98,8 +109,13 @@ export async function processOzonJob(id?: string) {
     });
   } catch (error) {
     await writeDiagnostic("delivery.shipment.failed", { stage: "shipment", reason: error instanceof OzonDeliveryError ? error.code : "provider", attempts: job.attempts + 1 });
+    const transient = error instanceof OzonDeliveryError && (error.retryable || error.code === "transport" || error.code === "rate");
+    const delay = transient && job.status === "PENDING" ? retryDelayMs({
+      attempt: job.attempts + 1, maxAttempts: maxCreateAttempts, baseMs: 60_000,
+      maxDelayMs: 3600_000, remainingMs: 3600_001, retryAfterMs: error.retryAfterMs,
+    }) : null;
     // Do not postpone a cancellation requested while this call was in flight.
-    await prisma.ozonDeliveryJob.updateMany({ where: { id: job.id, lockToken, cancelRequestedAt: null }, data: { nextAttemptAt: new Date(Date.now() + Math.min(3600000, 60000 * 2 ** Math.min(job.attempts, 6))) } });
+    await prisma.ozonDeliveryJob.updateMany({ where: { id: job.id, lockToken, cancelRequestedAt: null }, data: delay === null ? { status: "REVIEW" } : { nextAttemptAt: new Date(Date.now() + delay) } });
     await prisma.ozonDeliveryJob.updateMany({ where: { id: job.id, lockToken }, data: { error: error instanceof OzonDeliveryError ? error.code : "provider", lockToken: null, lockedUntil: null } });
   }
   return true;

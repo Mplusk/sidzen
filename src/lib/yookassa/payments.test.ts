@@ -7,7 +7,8 @@ vi.mock("@/lib/stock-reservations", () => ({ releaseUnsentStock: m.release }));
 vi.mock("@/lib/late-order-stock", () => ({ restoreExpiredOrderStock: m.restore }));
 vi.mock("@/lib/order-cart-restore", () => ({ lockOrderProductsForCartReturn: m.lockCartProducts, returnOrderToCart: m.restoreCart, removeUnchangedReturnedItems: m.removeReturned }));
 vi.mock("@/lib/telegram/status", () => ({ queueTelegramCancellation: m.cancelNotice, queueTelegramLatePayment: m.lateNotice }));
-import { applyYooKassaPayment, recoverUnboundYooKassaPayment } from "./payments";
+import { applyYooKassaPayment, createYooKassaPayment, recoverUnboundYooKassaPayment } from "./payments";
+import { encryptSecret } from "@/lib/integration-secrets";
 
 const payment = { id: "payment", provider: "yookassa-online", orderId: "order", externalId: null, amount: 240, status: "PENDING", paidAt: null, payload: { version: 1, shopId: "123", firstAttemptAt: "2026-11-03T12:00:00.000Z", request: "encrypted" }, order: { id: "order", kind: "ORDER", status: "AWAITING_PAYMENT", total: 240, currency: "RUB", deletedAt: null, reservationExpiredAt: null } };
 const remote = { id: "28646d50-000f-5000-a000-1fe4f81e5e88", status: "succeeded" as const, paid: true, test: false, amount: { value: "240.00", currency: "RUB" as const }, metadata: { orderId: "order", paymentId: "payment" }, recipient: { account_id: "123" }, receipt_registration: "succeeded" as const };
@@ -15,6 +16,33 @@ describe("verified YooKassa payment", () => {
   beforeEach(() => {
     vi.resetAllMocks(); m.find.mockResolvedValue(payment); m.limit.mockReturnValue({ allowed: true }); m.release.mockResolvedValue(true); m.orderUpdate.mockResolvedValue({ count: 1 });
     m.transaction.mockImplementation(callback => callback({ $executeRaw: vi.fn(), payment: { findUnique: m.find, update: m.update }, order: { updateMany: m.orderUpdate, update: m.orderUpdateOne }, auditLog: { create: m.audit }, yooKassaSettlement: { updateMany: m.settleUpdate }, ozonDeliveryJob: { updateMany: m.cancelOzon }, cdekDeliveryJob: { updateMany: m.cancelCdek } }));
+  });
+  it("never retries a payment POST inline and preserves the exact stored request and key on reconciliation", async () => {
+    vi.stubEnv("INTEGRATION_ENCRYPTION_KEY", "synthetic-unit-test");
+    const transport = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected payment retry"))
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(new Response("", { status: 503, headers: { "Retry-After": "1" } }));
+    try {
+      const body = JSON.stringify({ amount: remote.amount, metadata: remote.metadata });
+      const payload = { ...payment.payload, firstAttemptAt: new Date().toISOString(), request: encryptSecret(body, "yookassa.payment:payment") };
+      const config = { enabled: true, checkedAt: new Date().toISOString(), receiptsConfirmed: true, shopId: "123", secret: encryptSecret("fixture", "integrations.yookassa-online") };
+      m.transaction.mockImplementation(work => work({
+        $executeRaw: vi.fn(), siteSetting: { findUnique: async () => ({ value: config }) },
+        order: { findUniqueOrThrow: async () => ({ ...payment.order, payment: { ...payment, payload } }) },
+      }));
+      await expect(createYooKassaPayment(payment.orderId)).rejects.toThrow("timeout");
+      expect(transport).toHaveBeenCalledOnce();
+      await expect(createYooKassaPayment(payment.orderId)).rejects.toThrow("payment-provider-503");
+      expect(transport).toHaveBeenCalledTimes(2);
+      for (const [, init] of transport.mock.calls) expect(init).toMatchObject({ method: "POST", body, headers: { "Idempotence-Key": payment.id } });
+    } finally { transport.mockRestore(); vi.unstubAllEnvs(); }
+  });
+  it("does not apply a second late-payment recovery or notification on repeated delivery", async () => {
+    m.find.mockResolvedValue({ ...payment, status: "PAID", externalId: remote.id, paidAt: new Date(), order: { ...payment.order, status: "PAID", reservationExpiredAt: new Date() } });
+    await applyYooKassaPayment(remote);
+    expect(m.restore).not.toHaveBeenCalled();
+    expect(m.lateNotice).not.toHaveBeenCalled();
+    expect(m.audit).not.toHaveBeenCalled();
   });
   it("does not contact the provider for unknown webhooks without an unbound payment or beyond the recovery limit", async () => {
     const fetch = vi.spyOn(globalThis, "fetch");

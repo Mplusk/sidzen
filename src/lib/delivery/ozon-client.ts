@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parseRetryAfterMs } from "@/lib/retry-policy";
 
 // Official contract: https://docs.ozon.ru/api/ozon-delivery/
 export const OZON_DELIVERY_SCOPES = ["delivery-api.shipment-method", "delivery-api.delivery", "delivery-api.delivery-point", "delivery-api.order", "delivery-api.posting"];
@@ -16,7 +17,7 @@ export class OzonDeliveryError extends Error {
   checkoutFailure?: OzonCheckoutFailure;
   expectedParcels?: number;
   receivedParcels?: number;
-  constructor(public readonly code: string, public readonly retryable = false) { super(code); }
+  constructor(public readonly code: string, public readonly retryable = false, public readonly retryAfterMs?: number) { super(code); }
 }
 
 export class OzonDeliveryClient {
@@ -50,7 +51,11 @@ export class OzonDeliveryClient {
       if (!response.ok) {
         // Discard error bodies without logging provider/customer data.
         await response.body?.cancel().catch(() => undefined);
-        throw new OzonDeliveryError(response.status === 401 || response.status === 403 ? "credentials" : response.status === 429 ? "rate" : "provider", [502, 503, 504].includes(response.status));
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const code = response.status === 401 || response.status === 403 ? "credentials" : response.status === 429 ? "rate" : "provider";
+        const retryable = [502, 503, 504].includes(response.status) ||
+          (code === "rate" && this.quoteDeadline !== undefined && retryAfterMs !== undefined);
+        throw new OzonDeliveryError(code, retryable, retryAfterMs);
       }
       return response;
     }

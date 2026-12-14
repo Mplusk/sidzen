@@ -1,4 +1,5 @@
 import { OzonDeliveryClient, OzonDeliveryError } from "./ozon-client";
+import { retryDelayMs } from "@/lib/retry-policy";
 
 // One budget for OAuth, PVZ info, recipient check, quote, redirects and retries.
 // Only quote reads are allowed by this client; mutations keep their existing queue.
@@ -13,9 +14,14 @@ export async function retryOzonQuote<T>(credentials: { clientId: string; clientS
       error.attempts = attempts;
       // Give an unexplained provider rejection a little time to recover, while
       // retaining the same total budget and the three-attempt limit.
-      const delay = attempts * (error.checkoutFailure === "provider-rejection" ? 2000 : 500);
-      if (attempts >= 3 || (error.code !== "transport" && !error.retryable) || Date.now() + delay >= deadline) throw error;
+      if (error.code !== "transport" && !error.retryable) throw error;
+      const delay = retryDelayMs({
+        attempt: attempts, maxAttempts: 3, baseMs: error.checkoutFailure === "provider-rejection" ? 2000 : 500,
+        maxDelayMs: OZON_QUOTE_BUDGET_MS, remainingMs: deadline - Date.now(), retryAfterMs: error.retryAfterMs,
+      });
+      if (delay === null) throw error;
       await new Promise<void>(resolve => setTimeout(resolve, delay));
+      if (Date.now() >= deadline) throw error;
     }
   }
 }

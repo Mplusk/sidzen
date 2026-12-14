@@ -38,8 +38,9 @@ sidzen.shop {
         log_append @private edge_rule private
         respond @private 404
         log_append @sensitive edge_rule sensitive
-        respond @sensitive 404
         log_append @foreign edge_rule unsupported
+        import /config/sidzen-waf/signals/*.caddy
+        respond @sensitive 404
         respond @foreign 404
         log_skip
         # Preserve multipart uploads for product editors and review photos.
@@ -62,6 +63,11 @@ sidzen.shop {
                 response_header_timeout 180s
             }
         }
+    }
+    handle_errors {
+        respond @sensitive 404
+        respond @foreign 404
+        respond "{err.status_text}" {err.status_code}
     }
 }
 

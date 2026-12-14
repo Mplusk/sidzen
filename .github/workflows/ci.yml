@@ -44,6 +44,8 @@ jobs:
       - name: Test the standalone CrowdSec gateway
         working-directory: deploy/crowdsec/gateway
         run: go test -count=1 ./...
+      - name: Test security statistics exporter
+        run: python3 -m unittest discover -s deploy/crowdsec -p test_export_stats.py -v
       - name: Start preinstalled PostgreSQL for isolated QA
         run: |
           sudo systemctl start postgresql.service

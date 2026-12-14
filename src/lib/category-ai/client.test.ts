@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { aiCategorySlug, categoryNameKey, classifyProduct, publicCatalogText, verifyCategoryAi } from "./client";
+import { aiCategorySlug, categoryNameKey, classifyProduct, deepSeekRetryDelay, publicCatalogText, verifyCategoryAi } from "./client";
 import { categoryAiConfigSchema } from "./config";
 import { safeDiagnosticDetails } from "../diagnostic-events";
 const config = categoryAiConfigSchema.parse({ enabled: true, apiKey: "fixture-api-key", revision: "v1", checkedAt: "2026-10-08" });
 const categories = [{ id: "cat1", name: "Салфетницы", parentId: null }];
 const answer = (value: unknown, finish_reason = "stop") => Response.json({ choices: [{ finish_reason, message: { content: JSON.stringify(value) } }] });
 describe("DeepSeek categorization", () => {
+  it("keeps throttled inference retries in the queue, within its existing three attempts", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response("", { status: 429, headers: { "Retry-After": "100" } }));
+    await expect(classifyProduct(config, { name: "Лампа" }, categories, transport)).rejects.toMatchObject({ retryable: true, retryAfterMs: 100_000 });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(deepSeekRetryDelay(1, 100_000)).toBeGreaterThanOrEqual(100_000);
+    expect(deepSeekRetryDelay(1, 901_000)).toBeNull();
+    expect(deepSeekRetryDelay(3)).toBeNull();
+  });
   it("instructs classification by purpose with a specific category instead of decor/3D-print prototypes", async () => {
     const catalog = [{ id: "decor", name: "Декор", parentId: null }, { id: "prototype", name: "Прототипы", parentId: null }, { id: "lamps", name: "Настольные светильники", parentId: null }];
     const transport = vi.fn(async (_url: Parameters<typeof fetch>[0], options?: RequestInit) => {

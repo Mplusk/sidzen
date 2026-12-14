@@ -36,6 +36,9 @@ type counters struct {
 	requests, allowed, blocked, observed, callbacks atomic.Uint64
 	headerOnly, saturated, engineErrors, timeouts   atomic.Uint64
 	badRequests, upstreamErrors                     atomic.Uint64
+	crsBlocked, crsObserved, crsChecked, crsLimited atomic.Uint64
+	scannerSignals, scannerBans, scannerDenied      atomic.Uint64
+	rates                                           [routeCount]atomic.Uint64
 }
 
 type gateway struct {
@@ -44,10 +47,15 @@ type gateway struct {
 	origin            *httputil.ReverseProxy
 	slots             chan struct{}
 	count             counters
+	limits            *limiter
+	started           time.Time
+	crs               string
+	crsMode           atomic.Value
 }
 
 func newGateway(mode, key, engine, app string) *gateway {
 	g := &gateway{
+		limits: newLimiter(), started: time.Now(),
 		mode: mode, key: key, engine: engine, slots: make(chan struct{}, checkLimit),
 		client: &http.Client{
 			Timeout: engineTimeout,
@@ -133,19 +141,29 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Header.Set(clientHeader, ip.Unmap().String())
+	if g.mode == "enforce" && g.throttled(w, r) {
+		return
+	}
 	callback := observeOnly(r)
 	if callback {
 		g.count.callbacks.Add(1)
 	}
-	ban, err := g.inspect(r)
+	ban, crs, err := g.inspect(r)
 	if err != nil {
 		// Incomplete client data must never become a valid, truncated origin request.
 		g.count.badRequests.Add(1)
 		reject(w, http.StatusBadRequest)
 		return
 	}
-	if ban {
+	if crs && (callback || !g.applyCRS(r.Header.Get(clientHeader))) {
+		g.count.crsObserved.Add(1)
+		crs = false
+	}
+	if ban || crs {
 		if g.mode == "enforce" && !callback {
+			if crs {
+				g.count.crsBlocked.Add(1)
+			}
 			g.count.blocked.Add(1)
 			reject(w, http.StatusForbidden)
 			return
@@ -185,47 +203,64 @@ func inspectionBody(r *http.Request) ([]byte, bool, error) {
 	return data, false, nil
 }
 
-func (g *gateway) inspect(r *http.Request) (bool, error) {
+func (g *gateway) inspect(r *http.Request) (bool, bool, error) {
 	select {
 	case g.slots <- struct{}{}:
 		defer func() { <-g.slots }()
 	default:
 		g.count.saturated.Add(1)
-		return false, nil
+		return false, false, nil
 	}
 	data, large, err := inspectionBody(r)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if large {
 		g.count.headerOnly.Add(1)
 	}
-	ban, err := g.decision(r, data, large)
+	// Both policies share one inspection deadline, excluding upload time.
+	ctx, cancel := context.WithTimeout(r.Context(), engineTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	ban, err := g.decision(r, g.engine, data, large)
+	if ban {
+		return true, false, nil
+	}
+	if err == nil && g.crs != "" {
+		// Avoid parsing truncated JSON/multipart as malformed input. Virtual
+		// patches inspect the larger bodies, CRS still checks the URI/headers.
+		limited := large || len(data) > 32768
+		if limited {
+			data = nil
+			g.count.crsLimited.Add(1)
+		}
+		var crs bool
+		crs, err = g.decision(r, g.crs, data, limited)
+		if err == nil {
+			g.count.crsChecked.Add(1)
+		}
+		if crs {
+			return false, true, nil
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			g.count.timeouts.Add(1)
 		} else {
 			g.count.engineErrors.Add(1)
 		}
-		return false, nil
+		return false, false, nil
 	}
-	if !ban {
-		g.count.allowed.Add(1)
-	}
-	return ban, nil
+	g.count.allowed.Add(1)
+	return false, false, nil
 }
 
-func (g *gateway) decision(r *http.Request, data []byte, large bool) (bool, error) {
+func (g *gateway) decision(r *http.Request, engine string, data []byte, large bool) (bool, error) {
 	method := http.MethodGet
 	if len(data) != 0 {
 		method = http.MethodPost
 	}
-	q, err := http.NewRequestWithContext(r.Context(), method, g.engine, bytes.NewReader(data))
-	if err != nil {
-		return false, err
-	}
 	h := r.Header.Clone()
-	q.Header = h
 	ip := r.Header.Get(clientHeader)
 	setForwarding(h, ip)
 	for _, line := range h.Values("Connection") {
@@ -240,7 +275,14 @@ func (g *gateway) decision(r *http.Request, data []byte, large bool) (bool, erro
 	if large {
 		h.Del("Content-Encoding")
 		h.Del("Content-Type")
+	} else if engine == g.crs && len(data) > 0 {
+		data = crsBody(r, h, data)
 	}
+	q, err := http.NewRequestWithContext(r.Context(), method, engine, bytes.NewReader(data))
+	if err != nil {
+		return false, err
+	}
+	q.Header = h
 	version := "11"
 	switch r.Header.Get(protoHeader) {
 	case "HTTP/1.0":
@@ -286,9 +328,21 @@ func (g *gateway) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &g.count
+	rates := make(map[string]uint64)
+	var limited uint64
+	for i, limit := range routeLimits {
+		n := c.rates[i].Load()
+		rates[limit.name] = n
+		limited += n
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"mode": g.mode, "requests": c.requests.Load(), "allowed": c.allowed.Load(),
+		"uptimeSeconds": int64(time.Since(g.started).Seconds()), "crs": g.policy(),
+		"crsBlocked": c.crsBlocked.Load(), "crsObserved": c.crsObserved.Load(),
+		"crsChecked": c.crsChecked.Load(), "crsLimited": c.crsLimited.Load(),
+		"scannerSignals": c.scannerSignals.Load(), "scannerBans": c.scannerBans.Load(),
+		"scannerDenied": c.scannerDenied.Load(), "rateLimited": limited, "rateByGroup": rates,
 		"blocked": c.blocked.Load(), "observed": c.observed.Load(), "callbacks": c.callbacks.Load(),
 		"header_only": c.headerOnly.Load(), "saturated": c.saturated.Load(),
 		"engine_errors": c.engineErrors.Load(), "timeouts": c.timeouts.Load(),
@@ -338,6 +392,9 @@ func main() {
 		os.Exit(1)
 	}
 	g := newGateway(mode, key, "http://engine:7422/", "app:3000")
+	g.crs = "http://engine:7423/"
+	g.loadPolicy()
+	signals := &http.Server{Addr: ":8081", Handler: http.HandlerFunc(g.scanner), ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second}
 	private := &http.Server{Addr: statsAddr, Handler: http.HandlerFunc(g.stats), ReadHeaderTimeout: 3 * time.Second}
 	front := &http.Server{
 		Addr: ":8080", Handler: g, ReadHeaderTimeout: 10 * time.Second,
@@ -345,7 +402,9 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	exited := make(chan error, 2)
+	exited := make(chan error, 3)
+	go g.watchPolicy(ctx)
+	go func() { exited <- signals.ListenAndServe() }()
 	go func() { exited <- private.ListenAndServe() }()
 	go func() { exited <- front.ListenAndServe() }()
 	select {
@@ -356,6 +415,7 @@ func main() {
 		drain, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		front.Shutdown(drain)
+		signals.Close()
 		private.Close()
 	}
 }

@@ -1,0 +1,14 @@
+# A separate verdict lets the gateway observe or roll back CRS alone.
+name: local/sidzen-crs
+default_remediation: ban
+log_level: error
+inband_rules:
+  - crowdsecurity/crs-4.31
+on_load:
+  - apply:
+      - SetMaxBodySize(32768)
+      - SetBodySizeExceededAction("partial")
+on_match:
+  - apply:
+      - CancelAlert()
+      - CancelEvent()

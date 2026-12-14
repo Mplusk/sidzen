@@ -55,6 +55,7 @@ try {
   await pruneMonitoring(); assert.equal((await prisma.monitoringCounter.findMany({ where: { path: "/faq/" } })).length, 1);
   await prisma.monitoringCounter.create({ data: { day: new Date(monitoringDay().getTime() - 86400000), path: productPath, productId: "previous-public-product-id", views: 2n } });
   const html = await (await get("/account/monitoring/", admin)).text(); assert(html.includes(prefix) && html.includes("Все просмотры") && !html.includes('name="ip"') && !html.includes('name="country"'));
+  assert(html.includes("Безопасность сайта"), "Superadmin should see the security panel even without a host snapshot");
   assert.equal((html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1].match(/<tr>/g) || []).length, 3, "One total per public URL even when a product was recreated");
   const markup = [...html.matchAll(/<form\b[\s\S]*?<\/form>/g)].map(match => match[0]).find(value => value.includes("clear-all-monitoring")); assert(markup);
   const form = new FormData();

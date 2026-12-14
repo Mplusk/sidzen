@@ -21,7 +21,7 @@ services:
       TEST_MODE: "true"
       DISABLE_ONLINE_API: "true"
       LOCAL_API_URL: http://127.0.0.1:8080
-      COLLECTIONS: crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules crowdsecurity/crs-4.31
+      COLLECTIONS: crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules crowdsecurity/crs-4.31-inband
       GOMEMLIMIT: 480MiB
   engine:
     <<: *crowdsec
@@ -38,10 +38,11 @@ services:
       - data:/var/lib/crowdsec/data
       - ./acquis.yaml:/etc/crowdsec/acquis.d/sidzen.yaml:ro
       - ./sidzen.yaml:/etc/crowdsec/appsec-configs/sidzen.yaml:ro
+      - ./crs.yaml:/etc/crowdsec/appsec-configs/sidzen-crs.yaml:ro
       - ./config.yaml.local:/etc/crowdsec/config.yaml.local:ro
     logging: {driver: none}
     healthcheck:
-      test: ["CMD-SHELL", "nc -z -w 2 127.0.0.1 7422 && cscli lapi status >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "nc -z -w 2 127.0.0.1 7422 && nc -z -w 2 127.0.0.1 7423 && cscli lapi status >/dev/null 2>&1"]
       interval: 30s
       timeout: 5s
       start_period: 30s
@@ -49,19 +50,22 @@ services:
     build:
       context: ./gateway
       network: none
-    image: sidzen-waf-gateway:local
+    image: ${GATEWAY_IMAGE:-sidzen-waf-gateway:local}
     networks:
       inspection: {}
       shop:
         aliases: [sidzen-waf-gateway]
     secrets: [bouncer_key_sidzen]
     restart: unless-stopped
+    volumes:
+      - ./policy:/etc/sidzen-policy:ro
     stop_grace_period: 30s
     read_only: true
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     environment:
       WAF_MODE: ${WAF_MODE:-monitor}
+      CRS_MODE: ${CRS_MODE:-monitor}
       GOMEMLIMIT: 144MiB
       GOMAXPROCS: "2"
     mem_limit: 224m

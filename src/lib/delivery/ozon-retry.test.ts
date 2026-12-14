@@ -6,10 +6,29 @@ const credentials = { clientId: "fixture", clientSecret: "synthetic-secret" };
 const request: OzonCheckoutRequest = { recipient: { phone_number: "+79991234567" }, delivery: { delivery_point: { delivery_point_id: 42 } }, postings: [{ request_id: 1, shipment_method_id: 7, cutoff_at: "2030-01-01T12:00:00Z", declared_value: { amount: "240.00", currency_code: "RUB" }, dimensions: { weight_g: 100, length_mm: 200, width_mm: 100, height_mm: 50 } }] };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const quote = () => json({ results: [{ request_id: 1, posting: { estimated_delivery_cost: { amount: "100.00", currency_code: "RUB" }, estimated_insurance_cost: { amount: "2.00", currency_code: "RUB" }, estimated_delivery_days: 3, cutoff_at: request.postings[0].cutoff_at } }] });
-beforeEach(() => vi.useFakeTimers());
+beforeEach(() => { vi.useFakeTimers(); vi.spyOn(Math, "random").mockReturnValue(0); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("bounded quote-only Ozon retries", () => {
+  it.each([429, 503])("honours Retry-After plus jitter on a temporary quote response (%i)", async status => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ access_token: "token" }))
+      .mockResolvedValueOnce(json({ can_be_delivered: true }))
+      .mockResolvedValueOnce(new Response("", { status, headers: { "Retry-After": "5" } }))
+      .mockResolvedValueOnce(json({ can_be_delivered: true })).mockResolvedValueOnce(quote());
+    vi.stubGlobal("fetch", fetcher);
+    const pending = retryOzonQuote(credentials, api => api.checkout(request));
+    await vi.advanceTimersByTimeAsync(5124);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ attempts: 2 });
+  });
+  it("does not squeeze a provider wait into the remaining quote budget", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response("", { status: 503, headers: { "Retry-After": "45" } }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(retryOzonQuote(credentials, api => api.checkout(request))).rejects.toMatchObject({ attempts: 1 });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
   it("recovers after an OAuth network failure without waiting for another click", async () => {
     const fetcher = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error("private raw error"))
       .mockResolvedValueOnce(json({ access_token: "fixture-token" })).mockResolvedValueOnce(json({ can_be_delivered: true })).mockResolvedValueOnce(quote());

@@ -1,0 +1,22 @@
+# Intercept only Caddy's existing denials. No request path, query, cookies,
+# authorization headers or body are needed on the internal signal listener.
+reverse_proxy @sensitive sidzen-waf-gateway:8081 {
+    method GET
+    rewrite /sensitive?
+    header_up -*
+    header_up X-Sidzen-Client-IP {remote_host}
+    transport http {
+        dial_timeout 250ms
+        response_header_timeout 500ms
+    }
+}
+reverse_proxy @foreign sidzen-waf-gateway:8081 {
+    method GET
+    rewrite /foreign?
+    header_up -*
+    header_up X-Sidzen-Client-IP {remote_host}
+    transport http {
+        dial_timeout 250ms
+        response_header_timeout 500ms
+    }
+}

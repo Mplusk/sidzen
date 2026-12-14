@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Prisma, ReviewAiJob } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getCategoryAiConfig } from "@/lib/category-ai/config";
+import { deepSeekRetryDelay } from "@/lib/category-ai/client";
 import { purchasedProductWhere } from "@/lib/reviews";
 import { writeDiagnostic } from "@/lib/diagnostics";
 import { getReviewAiConfig, reviewTransferApproved } from "./config";
@@ -67,8 +68,8 @@ export async function processReviewAiJob(transport: typeof fetch = fetch) {
     await writeDiagnostic(changed ? "review-ai.approved" : "review-ai.manual");
     return changed;
   } catch (error) {
-    const retry = error instanceof ReviewAiError && error.retryable && job.attempts < 3;
-    await prisma.reviewAiJob.updateMany({ where: { reviewId: job.reviewId, status: "RUNNING", leaseToken: job.leaseToken }, data: { status: retry ? "PENDING" : "MANUAL", reason: retry ? "queued" : "unavailable", availableAt: new Date(Date.now() + job.attempts * 30000), leaseToken: null, leaseUntil: null } });
+    const delay = error instanceof ReviewAiError && error.retryable ? deepSeekRetryDelay(job.attempts, error.retryAfterMs) : null;
+    await prisma.reviewAiJob.updateMany({ where: { reviewId: job.reviewId, status: "RUNNING", leaseToken: job.leaseToken }, data: { status: delay !== null ? "PENDING" : "MANUAL", reason: delay !== null ? "queued" : "unavailable", availableAt: new Date(Date.now() + (delay ?? 0)), leaseToken: null, leaseUntil: null } });
     await writeDiagnostic("review-ai.manual"); return false;
   }
 }

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 const deployment = readFileSync("scripts/deploy-release.sh", "utf8");
 const composeFunction = deployment.match(/compose_for\(\) \{[\s\S]*?\n\}/)?.[0];
+const python = process.platform === "win32" ? "python" : "python3";
 
 describe("SSH-streamed release deployment", () => {
   it("does not let Compose consume the remaining deployment commands", () => {
@@ -30,6 +31,52 @@ describe("SSH-streamed release deployment", () => {
     expect(deployment).toContain('gzip -dc "$image_artifact" | docker image load');
     expect(deployment).toContain('"3dprinta-${service_image}:${release_sha}"');
     expect(deployment).toContain('up -d --no-build --remove-orphans');
+  });
+
+  it("checks the live shared Caddy, the bind contents and effective service configuration", () => {
+    execFileSync(python, ["-B", "scripts/test-shared-proxy.py"], { stdio: "pipe" });
+  });
+
+  it("uses the same isolated service selection for activation and rollback", () => {
+    const start = deployment.match(/start_release\(\) \{[\s\S]*?\n\}/)?.[0];
+    const rollback = deployment.match(/rollback\(\) \{[\s\S]*?\n\}/)?.[0];
+    expect(deployment).toContain('if ! start_release "$final_release"; then');
+    expect(start).toBeDefined();
+    expect(rollback).toBeDefined();
+    const script = [
+      "set -Eeo pipefail",
+      "final_release=/nonexistent/new previous_release=. shared_env=/nonexistent/test.env DEPLOY_PREBUILT_IMAGES=true",
+      'ln() { :; }',
+      'compose_for() { printf "compose:%s\\n" "$*"; }',
+      'python3() { if [[ "$2" == reuse ]]; then return "$result"; fi; }',
+      start, rollback,
+      'for result in 0 1; do start_release "$final_release"; (rollback test) || [[ "$?" == 1 ]]; done',
+    ].join("\n");
+    const commands = execFileSync("bash", ["-s"], { input: script, encoding: "utf8", stdio: "pipe" })
+      .split("\n").filter(line => line.startsWith("compose:"));
+    expect(commands).toEqual([
+      "compose:/nonexistent/new up -d --no-build app marketplace-worker",
+      "compose:. up -d --no-build app marketplace-worker",
+      "compose:/nonexistent/new up -d --no-build --remove-orphans",
+      "compose:. up -d --no-build --remove-orphans",
+    ]);
+  });
+
+  it("preserves the mounted release and skips release pruning on failed inspection", () => {
+    const cleanup = deployment.match(/cleanup_successful_deploy\(\) \{[\s\S]*?\n\}/)?.[0];
+    expect(cleanup).toBeDefined();
+    const script = [
+      "set -Eeo pipefail",
+      "release_root=/nonexistent/releases release_sha=new final_release=/nonexistent/new incoming_root=/nonexistent/incoming",
+      'release_image_ids() { :; }; cleanup_unused_shop_images() { :; }; docker() { :; }',
+      'python3() { printf "%s\\n" "$release_root/pinned"; return "$result"; }',
+      'find() { if [[ "$1" == "$release_root" ]]; then printf "%s\\0" "$release_root/pinned" "$release_root/unused"; fi; }',
+      'rm() { printf "prune:%s\\n" "$*"; }',
+      cleanup,
+      "for result in 0 1; do cleanup_successful_deploy; done",
+    ].join("\n");
+    expect(execFileSync("bash", ["-s"], { input: script, encoding: "utf8", stdio: "pipe" }))
+      .toBe("prune:-rf -- /nonexistent/releases/unused\n");
   });
 
   it("keeps backups from consuming following commands in a streamed SSH session", () => {
@@ -77,6 +124,6 @@ describe("SSH-streamed release deployment", () => {
       "assert estimate(output) == len(compressed) + len(raw) + 2 * len(b'raw layer') + 4",
       "print('counted-without-extraction')",
     ].join("\n");
-    expect(execFileSync("python3", ["-c", script], { encoding: "utf8" })).toBe("counted-without-extraction\n");
+    expect(execFileSync(python, ["-c", script], { encoding: "utf8" }).trim()).toBe("counted-without-extraction");
   });
 });

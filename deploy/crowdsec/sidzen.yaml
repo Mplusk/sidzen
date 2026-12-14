@@ -8,17 +8,10 @@ inband_rules:
   - crowdsecurity/appsec-generic-test
 outofband_rules:
   - crowdsecurity/experimental-*
-  - crowdsecurity/crs-4.31
 on_load:
   - apply:
       - SetMaxBodySize(2097152)
       - SetBodySizeExceededAction("partial")
-# Keep expensive background CRS analysis away from binary uploads and large
-# text bodies. The foreground virtual patches still inspect up to 2 MiB.
-pre_eval:
-  - filter: IsOutBand && req.ContentLength > 32768
-    apply:
-      - SkipProcessing("large background body")
 # Only return a per-request verdict. No alerts with request data, IP bans or
 # decisions shared with other services. Local per-rule metrics remain enabled.
 on_match:

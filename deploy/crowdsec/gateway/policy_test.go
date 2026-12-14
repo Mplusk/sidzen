@@ -1,0 +1,80 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestCRSRollout(t *testing.T) {
+	var calls atomic.Int32
+	g := testGateway(t, "enforce", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(200)
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(204)
+	})
+	crs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if len(b) > 32768 {
+			t.Error("large body sent to CRS")
+		}
+		w.WriteHeader(403)
+		io.WriteString(w, "{\"action\":\"ban\"}")
+	}))
+	defer crs.Close()
+	g.crs = crs.URL
+	if send(g, request("GET", "/catalog/", nil)).Code != 204 {
+		t.Fatal("blocked during observation")
+	}
+	g.crsMode.Store("canary")
+	n := 0
+	for i := 1; i < 255; i++ {
+		ip := fmt.Sprintf("192.0.2.%d", i)
+		if g.applyCRS(ip) {
+			n++
+		}
+	}
+	if n == 0 || n > 60 {
+		t.Fatal("bad canary")
+	}
+	g.crsMode.Store("enforce")
+	if send(g, request("POST", "/cart/", strings.NewReader(strings.Repeat("x", 40000)))).Code != 403 {
+		t.Fatal("missing decision")
+	}
+	if send(g, request("POST", "/api/payments/yookassa/", nil)).Code != 204 ||
+		g.count.crsBlocked.Load() != 1 || g.count.crsObserved.Load() != 2 || calls.Load() != 2 {
+		t.Fatal("bad callback or metrics")
+	}
+}
+
+func TestLimitsBeforeInspection(t *testing.T) {
+	var inspected atomic.Int32
+	g := testGateway(t, "enforce", func(w http.ResponseWriter, _ *http.Request) {
+		inspected.Add(1)
+		w.WriteHeader(200)
+	}, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	for range routeLimits[authRoute].burst {
+		send(g, request("GET", "/login/", nil))
+	}
+	limited := send(g, request("GET", "/login/", nil))
+	if limited.Code != 429 || limited.Header().Get("Retry-After") == "" ||
+		inspected.Load() != int32(routeLimits[authRoute].burst) {
+		t.Fatal("wrong 429")
+	}
+	for range totalSignals {
+		w := httptest.NewRecorder()
+		g.scanner(w, request("GET", "/foreign", nil))
+		if w.Code != 404 {
+			t.Fatal("not denied")
+		}
+	}
+	if send(g, request("GET", "/", nil)).Code != 403 || g.count.scannerBans.Load() != 1 ||
+		send(g, request("POST", "/api/payments/tochka/", nil)).Code != 204 {
+		t.Fatal("scanner block or callback policy")
+	}
+}

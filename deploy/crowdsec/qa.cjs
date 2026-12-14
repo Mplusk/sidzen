@@ -84,7 +84,7 @@ function request(address, id, path, body, type, chunked = false) {
         const instance = res.headers["x-qa-instance"];
         try {
           resolve({
-            status: res.statusCode, instance, source,
+            status: res.statusCode, instance, source, retry: res.headers["retry-after"],
             data: instance ? JSON.parse(Buffer.concat(chunks).toString()) : null,
           });
         } catch (e) { reject(e); }
@@ -112,7 +112,7 @@ function multipart(size) {
 }
 
 async function run() {
-  assert(["monitor", "enforce", "failopen"].includes(phase), "invalid QA phase");
+  assert(["monitor", "enforce", "failopen", "limits"].includes(phase), "invalid QA phase");
   const local = id => request("127.0.0.1", id, control);
   const { instance } = await local(randomUUID());
   assert(instance, "run inside the mock container");
@@ -126,7 +126,7 @@ async function run() {
     const { data: count } = await local(id);
     if (status !== 200) {
       assert.equal(count.completed, 0, name + " reached origin");
-      if (status === 403) assert.equal(count.attempts, 0, name + " reached origin");
+      if (status !== 413) assert.equal(count.attempts, 0, name + " reached origin");
     } else {
       assert.equal(result.instance, instance, "edge did not reach this mock");
       assert.deepEqual(count, { attempts: 1, completed: 1 }, name + " duplicated");
@@ -156,8 +156,51 @@ async function run() {
 
   // Confirm the exact mock identity before sending any synthetic POSTs.
   await check("home", "/");
+  if (phase === "limits") {
+    // Test only against this private mock. No login data, no real account.
+    let hit = false;
+    for (let i = 0; i < 16; i++) {
+      const id = randomUUID();
+      const reply = await request(address, id, "/login/");
+      if (reply.status === 429) {
+        assert(Number(reply.retry) >= 1);
+        assert.equal((await local(id)).data.attempts, 0);
+        hit = true;
+        break;
+      }
+      assert.equal(reply.instance, instance);
+    }
+    assert(hit, "missing throttle");
+    await check("cart independent of auth", "/cart/");
+    // Fixtures map these harmless paths to the two Caddy denial groups.
+    for (let i = 0; i < 6; i++)
+      await check("blocked fixture", i % 2 ? "/qa-denied-a" : "/qa-denied-b", { status: 404 });
+    await check("temporary ban", "/catalog/", { status: 403 });
+    await check("exempt callback", "/api/payments/yookassa/", { type: "application/json", body: Buffer.from("{}") });
+    return;
+  }
   await check("catalog", "/catalog/?q=%D0%94%D0%BE%D0%BC&sort=a%2Bb&sort=b");
   await check("admin", "/admin/");
+  await check("catalog filters", "/catalog/?q=" + encodeURIComponent("Полотенце 50×90, лён & хлопок") + "&_rsc=demo");
+  await check("delivery lookup", "/api/delivery/ozon/points/?city=" + encodeURIComponent("Санкт-Петербург") + "&zoom=13");
+  await check("login form", "/login/", {
+    type: "application/x-www-form-urlencoded", body: Buffer.from("email=qa%40example.test&returnTo=%2Faccount%2F"),
+  });
+  await check("cart action", "/cart/", { type: "text/plain;charset=UTF-8", body: Buffer.from('[{"qty":2}]') });
+  await check("checkout action", "/checkout/", { type: "application/json", body: Buffer.from(JSON.stringify({
+    recipient: "О’Коннор", comment: "Дом 12/1, кв. 8. Позвоните за 10 мин.", gift: "Чай & кофе",
+  })) });
+  await check("checkout form", "/checkout/", {
+    type: "multipart/form-data; boundary=sidzen-qa",
+    body: Buffer.from('--sidzen-qa\r\nContent-Disposition: form-data; name="1_name"\r\n\r\nО’Коннор\r\n--sidzen-qa--\r\n'),
+  });
+  await check("checkout contact", "/checkout/", {
+    type: "application/x-www-form-urlencoded", body: Buffer.from("name=" + encodeURIComponent("О’Коннор")),
+  });
+  await check("admin action", "/admin/products/qa/", { type: "application/json", body: Buffer.from(JSON.stringify({
+    title: "Светильник «Бутон»", description: "3D-печать. Размер 12 x 11 см, E14. Для дома и офиса.",
+  })) });
+  await check("social", "/api/auth/social/yandex/callback/?code=demo&state=demo");
   await check("payment", "/api/payments/yookassa/", {
     type: "application/json", body: Buffer.from('{ "type": "qa", "note": "тест" }\r\n'),
   });

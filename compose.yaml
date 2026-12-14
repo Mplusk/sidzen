@@ -83,6 +83,7 @@ services:
       - fetch-cache:/app/.next/cache/fetch-cache
       - privacy-ledger:/app/privacy-ledger
       - /opt/3dprinta/shared/restore/api:/run/sidzen-restore:ro
+      - /opt/3dprinta/shared/security:/run/sidzen-security:ro
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 15s
@@ -116,6 +117,7 @@ services:
       - model-files:/app/private-uploads
       - privacy-ledger:/app/privacy-ledger
       - /opt/3dprinta/shared/restore/flags:/run/sidzen-restore:ro
+      - /opt/3dprinta/shared/security:/run/sidzen-security:ro
     healthcheck:
       test: ["CMD", "node", "-e", "const fs=require('fs');if(Date.now()-Number(fs.readFileSync('/tmp/3dprinta-marketplace-heartbeat','utf8'))>60000)process.exit(1)"]
       interval: 20s

@@ -76,6 +76,16 @@ compose_for() {
     "${@:2}" < /dev/null
 }
 
+start_release() {
+  local release_dir="$1"
+  if python3 "${final_release}/scripts/shared-proxy.py" reuse "$release_dir"; then
+    printf 'Shared Caddy configuration unchanged. Starting shop services and their dependencies only.\n'
+    compose_for "$release_dir" up -d --no-build app marketplace-worker
+  else
+    compose_for "$release_dir" up -d --no-build --remove-orphans
+  fi
+}
+
 rollback() {
   local reason="$1"
   printf 'Deployment failed during %s.\n' "$reason" >&2
@@ -83,11 +93,13 @@ rollback() {
   if [[ -n "$previous_release" && -f "${previous_release}/compose.yaml" ]]; then
     printf 'Rolling back to %s.\n' "$previous_release" >&2
     ln -sfn "$shared_env" "${previous_release}/.env.production"
-    python3 "${final_release}/scripts/preserve-proxy-config.py" "$final_release" "$previous_release"
+    if ! python3 "${final_release}/scripts/shared-proxy.py" reuse "$previous_release"; then
+      python3 "${final_release}/scripts/preserve-proxy-config.py" "$final_release" "$previous_release"
+    fi
     if [[ "${DEPLOY_PREBUILT_IMAGES:-false}" != true ]]; then
       compose_for "$previous_release" build
     fi
-    compose_for "$previous_release" up -d --no-build --remove-orphans
+    start_release "$previous_release"
   else
     printf 'No previous release is available for automatic rollback.\n' >&2
   fi
@@ -117,13 +129,19 @@ wait_for_health() {
 }
 
 cleanup_successful_deploy() {
-  local old_release
+  local old_release pinned_release
   local current_image_ids
   current_image_ids="$(release_image_ids "$final_release")"
 
-  while IFS= read -r -d '' old_release; do
-    rm -rf -- "$old_release"
-  done < <(find "$release_root" -mindepth 1 -maxdepth 1 -type d ! -name "$release_sha" -print0)
+  if pinned_release="$(python3 "${final_release}/scripts/shared-proxy.py" pinned)"; then
+    while IFS= read -r -d '' old_release; do
+      if [[ "$old_release" != "$pinned_release" ]]; then
+        rm -rf -- "$old_release"
+      fi
+    done < <(find "$release_root" -mindepth 1 -maxdepth 1 -type d ! -name "$release_sha" -print0)
+  else
+    printf 'Could not verify the Caddy bind source. Retaining release directories.\n' >&2
+  fi
 
   find "$incoming_root" -mindepth 1 -maxdepth 1 -type f -name '*.tar.gz' -delete
 
@@ -221,6 +239,12 @@ if ! verify_backup_entrypoint "$staging_release"; then
 fi
 
 ln -sfn "$shared_env" "${staging_release}/.env.production"
+if [[ -d "$final_release" ]]; then
+  if ! pinned_release="$(python3 "${staging_release}/scripts/shared-proxy.py" pinned)" || [[ "$pinned_release" == "$final_release" ]]; then
+    printf 'Cannot safely overwrite a potentially mounted Caddy release. Existing containers unchanged.\n' >&2
+    exit 1
+  fi
+fi
 rm -rf -- "$final_release"
 mv "$staging_release" "$final_release"
 
@@ -275,7 +299,7 @@ if [[ -f /etc/nginx/conf.d/3dprinta-shop.conf ]]; then
     rollback "Nginx alias configuration"
   fi
 fi
-if ! compose_for "$final_release" up -d --no-build --remove-orphans; then
+if ! start_release "$final_release"; then
   rollback "container start or migration"
 fi
 

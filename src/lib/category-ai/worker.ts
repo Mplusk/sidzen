@@ -3,7 +3,7 @@ import type { Prisma, ProductCategoryAiJob } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { writeDiagnostic } from "@/lib/diagnostics";
 import { getCategoryAiConfig, categoryAiReady } from "./config";
-import { classifyProduct, categoryNameKey, aiCategorySlug, CategoryAiError, type AiProduct, type CategoryDecision } from "./client";
+import { classifyProduct, categoryNameKey, aiCategorySlug, CategoryAiError, deepSeekRetryDelay, type AiProduct, type CategoryDecision } from "./client";
 
 const lock = async (tx: Prisma.TransactionClient) => { await tx.$executeRaw`SELECT pg_advisory_xact_lock(73412027)`; };
 const fingerprint = (product: AiProduct) => createHash("sha256").update(JSON.stringify([product.name, product.shortDescription, product.description])).digest("hex");
@@ -79,8 +79,8 @@ export async function processCategoryAiJob(transport: typeof fetch = fetch) {
     return changed;
   } catch (error) {
     const safe = error instanceof CategoryAiError ? error : new CategoryAiError("response");
-    const pending = safe.retryable && job.attempts < 3;
-    const result = await prisma.productCategoryAiJob.updateMany({ where: { productId: job.productId, status: "RUNNING", generation: job.generation, leaseToken: job.leaseToken }, data: { status: pending ? "PENDING" : "FAILED", errorCode: safe.code, availableAt: new Date(Date.now() + job.attempts * 30_000), leaseToken: null, leaseUntil: null } });
+    const delay = safe.retryable ? deepSeekRetryDelay(job.attempts, safe.retryAfterMs) : null;
+    const result = await prisma.productCategoryAiJob.updateMany({ where: { productId: job.productId, status: "RUNNING", generation: job.generation, leaseToken: job.leaseToken }, data: { status: delay !== null ? "PENDING" : "FAILED", errorCode: safe.code, availableAt: new Date(Date.now() + (delay ?? 0)), leaseToken: null, leaseUntil: null } });
     if (result.count) await writeDiagnostic("category-ai.failed", { aiFailure: safe.code, attempts: job.attempts });
     return false;
   }

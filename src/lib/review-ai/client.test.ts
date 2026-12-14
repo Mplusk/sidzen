@@ -35,6 +35,9 @@ it("rejects uncertainty, unrelated content, generated prose, extra fields and tr
   expect(await checkReviewText(config, product, "Отзыв о товаре", 5, vi.fn().mockResolvedValue(answer(safe, "length")))).toBe("response");
 });
 it("bounds malformed responses and returns only safe errors on outage", async () => {
+  const limited = vi.fn<typeof fetch>().mockResolvedValue(new Response("", { status: 503, headers: { "Retry-After": "90" } }));
+  await expect(checkReviewText(config, product, "Отзыв о товаре", 5, limited)).rejects.toMatchObject({ retryable: true, retryAfterMs: 90_000 });
+  expect(limited).toHaveBeenCalledOnce();
   expect(await checkReviewText(config, product, "Отзыв о товаре", 5, vi.fn().mockResolvedValue(new Response("x".repeat(17000))))).toBe("response");
   await expect(checkReviewText(config, product, "Отзыв о товаре", 5, vi.fn().mockRejectedValue(new Error("secret URL")))).rejects.toEqual(new ReviewAiError(true));
 });

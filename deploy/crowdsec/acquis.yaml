@@ -5,3 +5,11 @@ appsec_configs:
   - local/sidzen
 labels:
   type: appsec
+---
+source: appsec
+name: sidzen-crs
+listen_addr: 0.0.0.0:7423
+appsec_configs:
+  - local/sidzen-crs
+labels:
+  type: appsec

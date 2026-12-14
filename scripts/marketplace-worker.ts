@@ -20,6 +20,7 @@ import { pruneOrphanReviewPhotos } from "../src/lib/review-image-maintenance";
 import { processCategoryAiJob } from "../src/lib/category-ai/worker";
 import { processReviewAiJob } from "../src/lib/review-ai/worker";
 import { processTelegramOrder, processTelegramStatus } from "../src/lib/telegram/worker";
+import { processSecurityAlerts } from "../src/lib/security-alerts";
 import { releaseExpiredStockHolds } from "../src/lib/stock-hold-expiration";
 
 let stopping = false;
@@ -97,6 +98,12 @@ const reviews = communicationLoop(async () => {
   }
 });
 const telegram = communicationLoop(async () => { await processTelegramOrder(); await processTelegramStatus(); });
+let nextSecurityCheck = 0;
+const securityAlerts = communicationLoop(async () => {
+  if (Date.now() < nextSecurityCheck) return;
+  nextSecurityCheck = Date.now() + 30000;
+  await processSecurityAlerts();
+});
 // Retention/file failures must not prevent carrier cancellations or imports.
 async function privacyRetentionLoop() {
   let next = 0;
@@ -186,4 +193,4 @@ try {
       await new Promise((resolve) => setTimeout(resolve, 5000));
     }
   }
-} finally { stopping = true; clearInterval(pulse); await Promise.all([finances, categories, reviews, telegram, retention, pickupDirectory, stockHolds]); await prisma.$disconnect(); }
+} finally { stopping = true; clearInterval(pulse); await Promise.all([finances, categories, reviews, telegram, securityAlerts, retention, pickupDirectory, stockHolds]); await prisma.$disconnect(); }
