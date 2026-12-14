@@ -54,6 +54,7 @@ type gateway struct {
 	started           time.Time
 	crs               string
 	crsMode           atomic.Value
+	geo               geoFilter
 }
 
 func newGateway(mode, key, engine, app string) *gateway {
@@ -148,11 +149,16 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusBadRequest)
 		return
 	}
-	r.Header.Set(clientHeader, ip.Unmap().String())
+	ip = ip.Unmap()
+	r.Header.Set(clientHeader, ip.String())
+	callback := observeOnly(r)
+	if g.geo.denied(ip, g.mode == "enforce" && !callback) {
+		rejectGeo(w)
+		return
+	}
 	if g.mode == "enforce" && g.throttled(w, r) {
 		return
 	}
-	callback := observeOnly(r)
 	if callback {
 		g.count.callbacks.Add(1)
 	}
@@ -376,6 +382,7 @@ func (g *gateway) stats(w http.ResponseWriter, r *http.Request) {
 		"engine_errors": c.engineErrors.Load(), "timeouts": c.timeouts.Load(),
 		"bad_requests": c.badRequests.Load(), "upstream_errors": c.upstreamErrors.Load(),
 		"client_canceled": c.clientCanceled.Load(),
+		"geo":             g.geo.stats(),
 	})
 }
 

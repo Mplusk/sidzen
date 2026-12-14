@@ -19,6 +19,7 @@ func (g *gateway) policy() string {
 }
 
 func (g *gateway) loadPolicy() {
+	g.geo.reload("/etc/sidzen-policy")
 	mode := os.Getenv("CRS_MODE")
 	if b, err := os.ReadFile("/etc/sidzen-policy/crs-mode"); err == nil {
 		mode = strings.TrimSpace(string(b))

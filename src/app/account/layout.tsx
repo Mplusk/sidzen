@@ -13,6 +13,7 @@ export default async function AccountLayout({ children }: { children: React.Reac
     { label: "Заявки покупателей", href: "/admin/orders/", visible: user.permissions.has("orders.read") || superadmin },
     { label: "Клиенты", href: "/account/clients/", visible: user.permissions.has("customers.read") || superadmin },
     { label: "Мониторинг", href: "/account/monitoring/", visible: user.permissions.has("monitoring.read") || superadmin },
+    { label: "Защита сайта · WAF", href: "/account/waf/", visible: superadmin },
     { label: "Подключения магазина", href: "/account/integrations/", visible: user.permissions.has("settings.write") || superadmin },
     { label: "Маркетплейсы", href: "/account/marketplaces/", visible: user.permissions.has("settings.write") || superadmin },
     { label: "Проверка отзывов", href: "/account/review-moderation/", visible: user.permissions.has("content.write") || superadmin },

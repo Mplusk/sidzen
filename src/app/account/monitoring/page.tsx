@@ -31,6 +31,7 @@ export default async function MonitoringPage({ searchParams }: { searchParams: P
   return <>
     <div className="monitoring-heading"><div><h1>Мониторинг</h1><p className="muted">Общие просмотры страниц и товаров. Без отслеживания посетителей.</p></div>{(user.permissions.has("monitoring.clear") || user.roles.includes("superadmin")) && <ClearMonitoring />}</div>
     {security && <section className="content-card" aria-label="Безопасность сайта"><h2>Безопасность сайта</h2>
+      <Link href="/account/waf/">Открыть дашборд WAF и настройки GeoIP →</Link>
       <p>Состояние: <strong>{({ ok: "работает", offline: "недоступна", stale: "данные устарели", unavailable: "нет данных" })[security.status]}</strong>{security.data && <> · обновлено {new Date(security.data.updatedAt).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })} МСК</>}</p>
       {security.data && <><p>Защита: <strong>{({ monitor: "наблюдение", enforce: "блокировка", offline: "недоступна" })[security.data.mode]}</strong> · правила CRS: <strong>{({ monitor: "наблюдение", canary: "проверка на 10% трафика", enforce: "блокировка" })[security.data.crs]}</strong>.</p>
         <p className="muted">Счётчики накоплены с последнего перезапуска защиты. Отказы CRS входят в число отклонённых WAF; ограничения и отказы сканерам показаны отдельно.</p>

@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({ open: vi.fn(), data: "", close: vi.fn() }));
 vi.mock("node:fs/promises", () => ({ open: m.open }));
-import { getSecurityStats } from "./security-stats";
+import { getSecurityStats, getWafSnapshot } from "./security-stats";
 const now = Date.parse("2026-12-01T10:00:00Z");
 const valid = { version: 1, updatedAt: new Date(now).toISOString(), mode: "monitor", crs: "monitor", uptimeSeconds: 100, requests: 100, blocked: 0, crsBlocked: 0, crsObserved: 0, scannerSignals: 0, scannerBans: 0, scannerDenied: 0, rateLimited: 0, rateByGroup: {}, engineErrors: 0, timeouts: 0, saturated: 0 };
 beforeEach(() => {
@@ -19,4 +19,21 @@ it("rejects extra personal fields, bad counters and oversized input", async () =
     m.data = JSON.stringify(candidate); expect((await getSecurityStats(now)).status).toBe("unavailable");
   }
   m.data = "x".repeat(16385); expect((await getSecurityStats(now)).status).toBe("unavailable");
+});
+it("reads only validated country aggregates and at most 60 points on the WAF dashboard", async () => {
+  const geo = { database: "2026-12", policyReady: true, denyCN: true, denyUA: false, blocked: 2,
+    blockedByCountry: { CN: 2, UA: 0 }, requestsByCountry: { RU: 50, CN: 2, ZZ: 1 } };
+  const point = { at: valid.updatedAt, requests: 53, denied: 2 };
+  m.data = JSON.stringify({ ...valid, geo, history: [point] });
+  expect((await getWafSnapshot(now)).data?.geo).toEqual(geo);
+  expect(m.open).toHaveBeenCalledWith("/run/sidzen-security/waf.json", "r");
+  for (const patch of [
+    { geo: { ...geo, database: "2026-13" } },
+    { geo: { ...geo, requestsByCountry: { "192.0.2.1": 10 } } },
+    { geo: { ...geo, denyUA: "false" } }, { history: Array(61).fill(point) },
+    { history: [{ ...point, path: "/checkout/" }] },
+  ]) {
+    m.data = JSON.stringify({ ...valid, ...patch });
+    expect((await getWafSnapshot(now)).status).toBe("unavailable");
+  }
 });

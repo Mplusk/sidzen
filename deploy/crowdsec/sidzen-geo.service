@@ -1,0 +1,20 @@
+[Unit]
+Description=Update the local SIDZEN country database from DB-IP Lite
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sidzen-waf/crowdsec
+ExecStart=/usr/bin/python3 -I -B /opt/sidzen-waf/crowdsec/update_geo.py
+TimeoutStartSec=180
+Nice=10
+MemoryMax=128M
+LimitFSIZE=48M
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sidzen-waf/crowdsec/policy
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

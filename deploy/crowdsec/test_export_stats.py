@@ -29,6 +29,50 @@ HEALTHY = b"healthy\nhealthy\n"
 
 
 class ExportStatsTests(unittest.TestCase):
+    def test_geo_rules_are_two_booleans_only_and_bad_updates_keep_the_last_policy(self):
+        desired = {"denyCN": True, "denyUA": False}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(exporter, "POLICY", Path(d) / "policy.json"), \
+                mock.patch.object(exporter, "docker") as docker, mock.patch("os.fchmod", create=True):
+            docker.return_value = json.dumps(desired).encode()
+            exporter.sync_policy()
+            self.assertIn("SET ROLE sidzen_runtime", docker.call_args.args[-1])
+            self.assertIn("security.waf_geo", docker.call_args.args[-1])
+            for bad in ({"denyCN": True}, desired | {"mode": "monitor"}, desired | {"denyUA": 1}, []):
+                docker.return_value = json.dumps(bad).encode()
+                with self.assertRaises(ValueError):
+                    exporter.sync_policy()
+                self.assertEqual(json.loads(exporter.POLICY.read_bytes()), desired)
+
+    def test_only_aggregate_data_in_dashboard_and_no_change_to_legacy_stats(self):
+        raw = input_stats()
+        raw.update(geo=dict(denyCN=True, denyUA=True, policyReady=True, blocked=6, database="2026-12",
+                            requestsByCountry={"CN": 6, "RU": 100}, blockedByCountry={"CN": 6, "UA": 0},
+                            ip="192.0.2.1"))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(exporter, "ROOT", Path(d)), \
+                mock.patch.object(exporter, "sync_policy"), mock.patch("os.fchmod", create=True), \
+                mock.patch.object(exporter, "docker", side_effect=[json.dumps(raw).encode(), ACTIVE, HEALTHY]):
+            exporter.export(True)
+            data = json.loads((Path(d) / "waf.json").read_bytes())
+            expected = raw["blocked"] + raw["scannerDenied"] + raw["rateLimited"] + 6
+            self.assertEqual(data["history"][0]["denied"], expected)
+            self.assertEqual(data["geo"]["blockedByCountry"]["CN"], 6)
+            self.assertNotIn("192.0.2.1", json.dumps(data))
+            self.assertNotIn("geo", json.loads((Path(d) / "stats.json").read_bytes()))
+        for field in ("requestsByCountry", "blockedByCountry"):
+            with self.assertRaises(ValueError):
+                exporter.geo_summary(raw["geo"] | {field: {"192.0.2.1": 1}})
+
+    def test_history_resets_on_restart_or_outage(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(exporter, "ROOT", Path(d)):
+            data = exporter.summarize(input_stats())
+            data.update(updatedAt="2026-12-01T10:00:00+00:00", uptimeSeconds=500)
+            data["history"] = exporter.history(data)
+            (Path(d) / "waf.json").write_text(json.dumps(data))
+            data.update(updatedAt="2026-12-01T10:01:00+00:00", uptimeSeconds=560)
+            self.assertEqual(len(exporter.history(data)), 2)
+            self.assertEqual(len(exporter.history(data | {"uptimeSeconds": 1})), 1)
+            self.assertEqual(exporter.history(data | {"mode": "offline"}), [])
+
     def test_summarize_allows_only_bounded_aggregate_fields(self):
         raw = input_stats()
         raw.update(ip="192.0.2.1", uri="/private")
