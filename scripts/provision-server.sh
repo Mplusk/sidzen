@@ -20,10 +20,12 @@ usermod -aG docker deploy
 install -d -m 0750 -o deploy -g deploy /opt/3dprinta /opt/3dprinta/incoming /opt/3dprinta/releases /opt/3dprinta/shared /var/backups/3dprinta
 if [[ ! -f /opt/3dprinta/shared/.env.production ]]; then
   db_password="$(openssl rand -hex 32)"
+  runtime_password="$(openssl rand -hex 32)"
   auth_secret="$(openssl rand -hex 32)"
   integration_key="$(openssl rand -hex 32)"
   admin_password="$(openssl rand -hex 16)"
   printf 'POSTGRES_PASSWORD=%s\nDATABASE_URL=postgresql://3dprinta:%s@db:5432/3dprinta?schema=public\nAUTH_SECRET=%s\nINTEGRATION_ENCRYPTION_KEY=%s\nNEXT_PUBLIC_SITE_URL=https://sidzen.shop\nUPLOAD_DIR=/app/private-uploads\nBOOTSTRAP_ADMIN_EMAIL=admin@sidzen.shop\nBOOTSTRAP_ADMIN_PASSWORD=%s\nPAYMENT_PROVIDER=manual\nDELIVERY_PROVIDER=manual\nYOOKASSA_ALLOW_TEST=false\n' "$db_password" "$db_password" "$auth_secret" "$integration_key" "$admin_password" > /opt/3dprinta/shared/.env.production
+  printf 'SIDZEN_RUNTIME_DATABASE_URL=postgresql://sidzen_runtime:%s@db:5432/3dprinta?schema=public\n' "$runtime_password" >> /opt/3dprinta/shared/.env.production
   chown deploy:deploy /opt/3dprinta/shared/.env.production
   chmod 0600 /opt/3dprinta/shared/.env.production
 fi
@@ -39,3 +41,4 @@ chmod 0644 /etc/cron.d/3dprinta-backup
 docker version --format '{{.Server.Version}}'
 docker compose version
 printf 'Server provisioned. Production secrets are stored in /opt/3dprinta/shared/.env.production.\n'
+printf 'Before the first startup, run only the db and migrate services, then run python3 scripts/provision-runtime.py as root. See deploy/RUSSIAN_VPS.md.\n'

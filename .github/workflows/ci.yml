@@ -37,6 +37,11 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Report dependency security advisories
+        # A registry outage must not prevent a security fix or rollback.
+        continue-on-error: true
+        timeout-minutes: 2
+        run: pnpm audit --audit-level high
       - run: pnpm prisma validate
       - run: pnpm prisma generate
       - run: pnpm lint

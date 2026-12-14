@@ -32,7 +32,7 @@ python3 - "$release/deploy/caddy/Caddyfile" "$root/shared/restore/Caddyfile" <<'
 from pathlib import Path
 import sys
 site = Path(sys.argv[1]).read_text().split('\nwww.sidzen.shop {', 1)[0]
-assert site.startswith('sidzen.shop {')
+assert 'sidzen.shop {' in site
 Path(sys.argv[2]).write_text(site.replace('sidzen.shop {', ':8080 {', 1) + '\n')
 CADDY
 cat > "$release/compose.yaml" <<'COMPOSE'
@@ -45,8 +45,17 @@ services:
       POSTGRES_PASSWORD: isolated-test-password
     volumes:
       - postgres-data:/var/lib/postgresql/data
+  migrate:
+    image: sidzen-restore-qa:latest
+    env_file: .env.production
+    command: ["false"]
   app:
     image: node:22-alpine
+    env_file: .env.production
+    environment: &runtime
+      DATABASE_URL: ${SIDZEN_RUNTIME_DATABASE_URL:?required}
+      POSTGRES_PASSWORD: ""
+      BOOTSTRAP_ADMIN_PASSWORD: ""
     command: ["node", "-e", "require('http').createServer((q,r)=>{r.writeHead(200,{'Content-Type':'application/json'});r.end(JSON.stringify({status:'ok',database:'ok'}))}).listen(3000,'0.0.0.0')"]
     ports: ["127.0.0.1:3000:3000"]
     volumes:
@@ -61,6 +70,7 @@ services:
   marketplace-worker:
     image: sidzen-restore-qa:latest
     env_file: .env.production
+    environment: *runtime
     command: ["sleep", "infinity"]
     volumes:
       - model-files:/app/private-uploads
@@ -108,6 +118,8 @@ chmod 0755 /tmp/sidzen-restore-bin/curl /tmp/sidzen-restore-bin/docker
 export PATH="/tmp/sidzen-restore-bin:$PATH"
 cd "$release"
 compose=(docker compose --project-name 3dprinta --env-file .env.production --file compose.yaml)
+# Compose requires all variables even when starting only the owner services.
+export SIDZEN_RUNTIME_DATABASE_URL=not-configured
 "${compose[@]}" up -d db
 ready=false
 for attempt in $(seq 1 60); do
@@ -118,12 +130,73 @@ for attempt in $(seq 1 60); do
   sleep 1
 done
 [[ "$ready" == true ]]
-"${compose[@]}" run --rm --no-deps --entrypoint ./node_modules/.bin/prisma marketplace-worker migrate deploy
+"${compose[@]}" run -T --rm --no-deps --entrypoint ./node_modules/.bin/prisma migrate migrate deploy
+unset SIDZEN_RUNTIME_DATABASE_URL
+owner() {
+  docker exec -i 3dprinta-db-1 psql -X -U 3dprinta -d 3dprinta -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+owner 'CREATE ROLE sidzen_runtime NOLOGIN'
+if python3 scripts/provision-runtime.py; then
+  printf 'Existing unconfigured role unexpectedly accepted.\n' >&2
+  exit 1
+fi
+[[ "$(owner "SELECT rolcanlogin FROM pg_roles WHERE rolname='sidzen_runtime'")" == f ]]
+if grep -q '^SIDZEN_RUNTIME_DATABASE_URL=' .env.production; then exit 1; fi
+owner 'DROP ROLE sidzen_runtime'
+python3 scripts/provision-runtime.py
+env_hash="$(sha256sum .env.production)"
+python3 scripts/provision-runtime.py
+[[ "$(sha256sum .env.production)" == "$env_hash" ]]
 "${compose[@]}" up -d --wait --wait-timeout 90 app marketplace-worker proxy
+
+assert_runtime() {
+  docker exec 3dprinta-marketplace-worker-1 node -e '
+    const { PrismaClient } = require("@prisma/client");
+    const assert = require("node:assert/strict");
+    const db = new PrismaClient();
+    (async () => {
+      assert.equal(process.env.POSTGRES_PASSWORD, "");
+      assert.equal(process.env.BOOTSTRAP_ADMIN_PASSWORD, "");
+      assert.equal(new URL(process.env.DATABASE_URL).username, "sidzen_runtime");
+      assert.equal((await db.$queryRaw`SELECT current_user::text AS login`)[0].login, "sidzen_runtime");
+      assert.equal(await db.product.count({where: {id: "fixture"}}), 1);
+    })().finally(() => db.$disconnect());'
+  owner 'BEGIN; CREATE TABLE public.runtime_fixture(id serial PRIMARY KEY);
+    SET LOCAL ROLE sidzen_runtime;
+    INSERT INTO public.runtime_fixture DEFAULT VALUES;
+    UPDATE public.runtime_fixture SET id=2 WHERE id=1;
+    DELETE FROM public.runtime_fixture WHERE id=2; ROLLBACK;'
+  [[ "$(owner "SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+                      AND NOT has_schema_privilege(oid, 'public', 'CREATE')
+                      AND NOT has_database_privilege(oid, current_database(), 'CREATE, TEMPORARY')
+                      AND NOT has_table_privilege(oid, 'public._prisma_migrations', 'SELECT, INSERT, UPDATE, DELETE')
+                      AND NOT has_table_privilege(oid, 'public.\"Product\"', 'TRUNCATE, REFERENCES, TRIGGER')
+                      FROM pg_roles WHERE rolname='sidzen_runtime'")" == t ]]
+}
+
+check_proxy() {
+  local expected="$1" path="$2" code
+  shift 2
+  code="$(curl --silent --show-error --retry 5 --retry-connrefused --max-time 5 \
+    --output /dev/null --write-out '%{http_code}' "$@" "http://127.0.0.1:18080$path")"
+  [[ "$code" == "$expected" ]] || { printf 'Proxy expected %s at %s, got %s.\n' "$expected" "$path" "$code" >&2; return 1; }
+}
+check_proxy 200 /api/health/
+check_proxy 200 /
+check_proxy 200 /cart/
+check_proxy 200 /checkout/
+check_proxy 200 /admin/
+check_proxy 200 /api/payments/yookassa/ -H 'Content-Type: application/json' --data '{}'
+check_proxy 404 /api/internal/
+check_proxy 404 /api/internal/catalog-invalidate/ --data ''
+check_proxy 404 /.env
+check_proxy 404 /index.php
+printf 'PASS: Caddy filters private paths and passes store requests to the synthetic backend.\n'
 docker run --rm --volume 3dprinta_privacy-ledger:/data alpine:3.20 sh -c 'chown 1001:1001 /data; chmod 0700 /data'
 docker exec 3dprinta-db-1 psql -U 3dprinta -d 3dprinta -v ON_ERROR_STOP=1 -c \
   "INSERT INTO \"Product\" (id,name,slug,sku,\"basePrice\",\"updatedAt\") VALUES ('fixture','snapshot','fixture','fixture',100,now())"
 docker run --rm --volume 3dprinta_model-files:/data alpine:3.20 sh -c 'printf snapshot > /data/fixture.txt'
+assert_runtime
 bash "$release/scripts/backup.sh"
 source_backup="$(find "$remote" -maxdepth 1 -type f -name 'sidzen-*.tar.age' -printf '%f\n' | head -1)"
 [[ -n "$source_backup" ]]
@@ -216,6 +289,8 @@ start_controlled_restore
 wait_for_restore
 [[ "$result" == succeeded ]]
 assert_fixture snapshot
+assert_runtime
+printf 'PASS: restored runtime has current and future DML privileges without schema or migration access.\n'
 printf 'PASS: controller restored the database and files from the encrypted test backup.\n'
 
 docker exec 3dprinta-db-1 psql -U 3dprinta -d 3dprinta -v ON_ERROR_STOP=1 -c \

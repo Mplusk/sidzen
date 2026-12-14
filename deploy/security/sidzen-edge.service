@@ -1,0 +1,17 @@
+[Unit]
+Description=SIDZEN public interface filter (host and forwarded Docker ports)
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target docker.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/sidzen-edge.nft
+ExecReload=/usr/sbin/nft -f /etc/sidzen-edge.nft
+ExecStop=/usr/sbin/nft delete table inet sidzen_edge
+
+[Install]
+WantedBy=multi-user.target

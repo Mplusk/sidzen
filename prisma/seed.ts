@@ -57,14 +57,17 @@ async function seedAccess() {
   // reactivate an archived owner or recreate one deliberately removed later.
   if (existingOwner) return;
   const email = (process.env.BOOTSTRAP_ADMIN_EMAIL ?? "admin@sidzen.shop").toLowerCase();
-  const password = process.env.BOOTSTRAP_ADMIN_PASSWORD ?? "ChangeMe-3dprinta-2026";
-  const admin = await prisma.user.upsert({
-    where: { email },
-    update: {},
-    create: { email, passwordHash: hashPassword(password), name: "Администратор 3DPRINTA", emailVerified: new Date() },
+  const password = process.env.BOOTSTRAP_ADMIN_PASSWORD;
+  if (!password || password.trim().length < 16 || password.length > 200 || /^change-?me/i.test(password)) {
+    throw new Error("Set a unique BOOTSTRAP_ADMIN_PASSWORD (16–200 characters) for the first owner.");
+  }
+  // Never promote an existing customer if the requested email is already in use.
+  await prisma.user.create({
+    data: {
+      email, passwordHash: hashPassword(password), name: "Администратор 3DPRINTA", emailVerified: new Date(),
+      roles: { create: { role: { connect: { code: "superadmin" } } } },
+    },
   });
-  const role = await prisma.role.findUniqueOrThrow({ where: { code: "superadmin" } });
-  await prisma.userRole.upsert({ where: { userId_roleId: { userId: admin.id, roleId: role.id } }, update: {}, create: { userId: admin.id, roleId: role.id } });
 }
 
 async function seedCatalog() {

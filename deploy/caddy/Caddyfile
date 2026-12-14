@@ -1,17 +1,65 @@
 sidzen.shop {
     encode zstd gzip
-    request_body {
-        max_size 105MB
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+        -Via
     }
-    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    # Only rule hits are logged. Never persist URLs, IPs, cookies or headers.
+    log sidzen_filter {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request delete
+                resp_headers delete
+                user_id delete
+            }
+        }
+    }
     @restoring file {
         root /run/sidzen-restore
         try_files maintenance
     }
+    @private path /api/internal /api/internal/* /private-uploads /private-uploads/* /privacy-ledger /privacy-ledger/* /backups /backups/*
+    @sensitive path_regexp sensitive (?i)(^|/)([.]env([.~-][^/]*)?|[.]git|[.]svn|[.]hg|[.]ssh|[.]htaccess|[.]htpasswd|[.]npmrc|dockerfile|compose[.]ya?ml)(/|$)|[.](sql|dump|bak|age)([.]gz)?/?$
+    @foreign path_regexp foreign (?i)^/(wp-admin|wp-includes|wp-content|phpmyadmin|cgi-bin)(/|$)|[.]php[0-9]?(/|$)
+    @products path /admin/products/*
+    @reviews path_regexp reviews ^/(account/reviews|catalog/[^/]+/[^/]+)/?$
+    @standard {
+        not path /admin/products/*
+        not path_regexp uploads ^/(account/reviews|catalog/[^/]+/[^/]+)/?$
+    }
     route {
-        respond @restoring "Магазин временно недоступен. Идёт восстановление данных." 503
+        handle @restoring {
+            log_skip
+            respond "Магазин временно недоступен. Идёт восстановление данных." 503
+        }
+        log_append @private edge_rule private
+        respond @private 404
+        log_append @sensitive edge_rule sensitive
+        respond @sensitive 404
+        log_append @foreign edge_rule unsupported
+        respond @foreign 404
+        log_skip
+        # Preserve multipart uploads for product editors and review photos.
+        request_body @products {
+            max_size 105MiB
+        }
+        request_body @reviews {
+            max_size 28MiB
+        }
+        request_body @standard {
+            max_size 2MiB
+        }
         reverse_proxy app:3000 {
             header_up X-Sidzen-Client-IP {remote_host}
+            header_up -Forwarded
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 180s
+            }
         }
     }
 }

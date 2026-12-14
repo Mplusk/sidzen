@@ -11,6 +11,7 @@ import { defaultSelection, priceProduct, type ProductSelection } from "@/lib/pro
 import { productOptionInclude, productOptions } from "@/lib/product-options-server";
 import { legacyStockReviewProductIds } from "@/lib/legacy-stock-availability";
 import { adjustLockedCartHold, expireCartHold, holdCartForCheckout, lockCartHold } from "@/lib/cart-stock-holds";
+import { reserveCheckoutAttempt } from "@/lib/rate-limit";
 
 const CART_COOKIE = "3dp_cart";
 
@@ -62,8 +63,12 @@ export async function addProductToCart(formData: FormData) { return saveProduct(
 export async function startCheckout() {
   const cart = await getCart();
   if (!cart?.items.length) redirect("/cart/?error=empty");
+  if (!cart.items.some(item => item.available)) redirect("/cart/?error=unavailable");
+  const resuming = cart.stockHold && cart.stockHold.expiresAt.getTime() > Date.now();
+  const releaseAttempt = reserveCheckoutAttempt(resuming ? "resume" : "hold", cart);
+  if (!releaseAttempt) redirect("/cart/?error=rate-limit");
   try { await holdCartForCheckout(prisma, cart); }
-  catch { redirect("/cart/?error=unavailable"); }
+  catch { releaseAttempt(); redirect("/cart/?error=unavailable"); }
   updateTag("catalog");
   revalidatePath("/", "layout");
   redirect("/checkout/");

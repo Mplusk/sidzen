@@ -41,6 +41,47 @@ from the previous environment so existing sessions and encrypted integration
 settings remain usable. Confirm database health after PostgreSQL initialization
 has finished, not during its temporary initialization server.
 
+## Database access during initial setup and recovery
+
+`DATABASE_URL` and `POSTGRES_PASSWORD` belong to the owner `3dprinta`. Only the
+migrator uses the owner URL. The storefront and worker use the separate
+`SIDZEN_RUNTIME_DATABASE_URL` login. PostgreSQL dumps do not include cluster
+roles. Restore data with `pg_restore --no-owner --no-privileges` as `3dprinta`,
+then apply the current migrations and runtime grants before starting the shop.
+
+On an existing migrated database, run `python3 scripts/provision-runtime.py`
+as root from the new release before switching to it. This generates a separate
+password in the shared environment if needed, verifies the login, and grants
+access to current and future application tables. If the role exists without
+the matching URL, stop and recover the original setting from the protected
+configuration backup. Do not reset the role or reuse the owner password.
+
+For a new database or an offline recovery, use the verified release directory
+with its image tag exported and the shared environment symlink in place.
+Apply the host overlay as in manual Compose operations below if one exists.
+The placeholder is scoped to the owner-only setup steps. It allows Compose
+to validate the file even when an older environment lacks the runtime URL.
+
+```bash
+set -e
+shop=(docker compose --project-name 3dprinta --env-file .env.production -f compose.yaml)
+if [[ -f /opt/3dprinta/shared/compose.override.yaml ]]; then
+  shop+=(-f /opt/3dprinta/shared/compose.override.yaml)
+fi
+SIDZEN_RUNTIME_DATABASE_URL=not-configured "${shop[@]}" up -d --wait db
+# For recovery, import the validated dump here before applying migrations.
+SIDZEN_RUNTIME_DATABASE_URL=not-configured "${shop[@]}" run -T --rm --no-deps \
+  --entrypoint ./node_modules/.bin/prisma migrate migrate deploy
+python3 scripts/provision-runtime.py
+```
+
+For an offline recovery, finish the privacy-ledger replay and checks described
+in `docs/OPERATIONS.md` before permitting traffic. The admin restore controller
+uses the owner migrator on the isolated candidate without running the seed,
+then reapplies `scripts/grant-runtime.sql` before switching databases.
+
+## Data location and backups
+
 Set `PERSONAL_DATA_RF_STORAGE_CONFIRMED=true` only after verifying that the actual
 database and backup storage are in Russia. This infrastructure setting does not
 replace the operator's other personal-data compliance obligations. Do not enable

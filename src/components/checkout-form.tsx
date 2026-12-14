@@ -22,6 +22,7 @@ import styles from "./checkout-form.module.css";
 
 type Delivery = { code: string; name: string; description: string | null; basePrice: number };
 const deliveryErrors: Record<string, string> = {
+  "rate-limit": "Слишком много попыток оформления. Попробуйте через 10 минут.",
   "temporary": "Не удалось отправить заявку из-за временного сбоя. Повторите попытку; поля формы сохранены.",
   "operator": "Магазин временно не может принять заявку. Свяжитесь с продавцом; введённые данные сохранены в этой форме.",
   "delivery": "Выбранный способ доставки больше недоступен. Выберите другой; контактные данные сохранены.",

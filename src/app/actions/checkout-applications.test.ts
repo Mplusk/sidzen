@@ -22,18 +22,36 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), updateTag: vi.fn() }));
 vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Error(`redirect:${path}`); } }));
 import { createOrderAction, createOrderWithState } from "./checkout";
 function form(delivery = "pickup") { const value = new FormData(); for (const [key, field] of Object.entries({ name: "Synthetic buyer", phone: "+79991234567", email: "qa@example.test", delivery, legal: "on", expectedTotal: "240", ozonQuote: "qa-signed", cartFingerprint: "fixture" })) value.set(key, field); return value; }
-beforeEach(() => {
-  vi.resetAllMocks(); m.user.mockResolvedValue({ id: "buyer" }); m.method.mockResolvedValue({ active: true, code: "pickup", name: "Pickup", basePrice: 0 });
+beforeEach(({ task }) => {
+  // Give each test an independent customer, with the real process-local limits.
+  vi.resetAllMocks(); m.user.mockResolvedValue({ id: task.id }); m.method.mockResolvedValue({ active: true, code: "pickup", name: "Pickup", basePrice: 0 });
   m.reserve.mockResolvedValue(new Map([["product", 1]])); m.snapshot.mockResolvedValue(undefined);
   m.fingerprint.mockReturnValue("fixture");
   m.paymentConfig.mockResolvedValue({ enabled: false }); m.createYoo.mockResolvedValue(null);
-  m.cart.mockResolvedValue({ id: "cart", items: [{ id: "item", productId: "product", available: true, canStartCheckout: true, quantity: 1, unitPrice: 240, updatedAt: new Date(), product: { name: "QA product", sku: "QA" }, quote: { config: {} } }] });
+  m.cart.mockResolvedValue({ id: "cart", userId: task.id, items: [{ id: "item", productId: "product", available: true, canStartCheckout: true, quantity: 1, unitPrice: 240, updatedAt: new Date(), product: { name: "QA product", sku: "QA" }, quote: { config: {} } }] });
   m.create.mockResolvedValue({ id: "application", number: "QA-1" }); m.claim.mockResolvedValue({ count: 1 }); m.notify.mockResolvedValue(undefined);
   m.verify.mockReturnValue({ config: "qa-config", cost: 125, days: 3, address: "QA pickup point", quoteVersion: 2, request: { recipient: { phone_number: "+79991234567" }, delivery: { delivery_point: { delivery_point_id: 42 } }, postings: [{ request_id: 1, shipment_method_id: 7, cutoff_at: "2030-01-01T12:00:00Z", declared_value: { amount: "240.00", currency_code: "RUB" }, dimensions: { weight_g: 100, length_mm: 200, width_mm: 100, height_mm: 50 } }] } });
   m.checkout.mockResolvedValue({ value: { cost: 125, days: 3 }, attempts: 1 });
   m.transaction.mockImplementation(callback => callback({ $executeRaw: vi.fn(), $queryRaw: vi.fn(), deliveryMethod: { findFirst: m.method }, cartItem: { deleteMany: m.claim }, order: { create: m.create }, auditLog: { create: m.audit }, privacyConsent: { update: vi.fn() } }));
 });
 describe("payment-free checkout application", () => {
+  it("limits both entry points before provider calls without charging failed orders", async () => {
+    const invalid = form(); invalid.delete("legal");
+    await expect(createOrderWithState({}, invalid)).resolves.toMatchObject({ error: "invalid" });
+    const changed = form(); changed.set("expectedTotal", "230");
+    await expect(createOrderWithState({}, changed)).resolves.toMatchObject({ error: "price" });
+    m.checkout.mockRejectedValueOnce(new Error("provider unavailable"));
+    await expect(createOrderWithState({}, form("ozon-delivery"))).resolves.toMatchObject({ error: "ozon-provider" });
+    m.transaction.mockRejectedValueOnce(new Error("rolled back"));
+    await expect(createOrderWithState({}, form())).resolves.toMatchObject({ error: "changed" });
+    for (let i = 0; i < 5; i++) await expect(createOrderAction(form())).rejects.toThrow("/checkout/success/QA-1/");
+    const next = form("ozon-delivery"); next.set("userId", "another"); next.set("cartId", "another");
+    await expect(createOrderWithState({}, next)).resolves.toMatchObject({ error: "rate-limit" });
+    await expect(createOrderAction(next)).rejects.toThrow("/checkout/?error=rate-limit");
+    expect(m.checkout).toHaveBeenCalledOnce();
+    expect(m.create).toHaveBeenCalledTimes(5);
+    expect(m.reserve).toHaveBeenCalledTimes(5);
+  });
   it("stops when the available cart has changed since the buyer reviewed it", async () => {
     m.fingerprint.mockReturnValue("different");
     await expect(createOrderWithState({}, form())).resolves.toMatchObject({ error: "changed" });
@@ -87,7 +105,7 @@ describe("payment-free checkout application", () => {
     const value = form(); if (payment) value.set("payment", payment);
     await expect(createOrderAction(value)).rejects.toThrow("/checkout/success/QA-1/");
     const data = m.create.mock.calls[0][0].data;
-    expect(data).toMatchObject({ kind: "APPLICATION", status: "NEW", userId: "buyer", total: 240 });
+    expect(data).toMatchObject({ kind: "APPLICATION", status: "NEW", userId: (await m.user()).id, total: 240 });
     expect(data).not.toHaveProperty("payment"); expect(data).not.toHaveProperty("fiscalReceipts"); expect(data.shipment.create).not.toHaveProperty("ozonJob");
     expect(m.bank).not.toHaveBeenCalled(); expect(m.grant).not.toHaveBeenCalled();
     expect(m.audit).toHaveBeenCalledWith({ data: expect.objectContaining({ action: "order.application.create" }) });

@@ -1,5 +1,6 @@
 "use server";
 
+import { createHash } from "node:crypto";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -23,7 +24,10 @@ export async function loginAction(formData: FormData) {
   const returnTo = safeReturnTo(formData.get("returnTo"), "/account/");
   if (!parsed.success) redirect(`/login/?error=invalid&returnTo=${encodeURIComponent(returnTo)}`);
   const ip = (await headers()).get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-  if (!rateLimit(`login:${ip}`, 10, 15 * 60 * 1000).allowed) redirect("/login/?error=rate-limit");
+  const windowMs = 15 * 60_000;
+  const account = createHash("sha256").update(parsed.data.email).digest("hex");
+  if (!rateLimit(`login:${ip}`, 10, windowMs).allowed ||
+      !rateLimit(`login-account:${account}`, 20, windowMs).allowed) redirect("/login/?error=rate-limit");
   const user = await prisma.user.findUnique({ where: { email: parsed.data.email }, include: { roles: { include: { role: { include: { permissions: true } } } } } });
   if (!user || !user.isActive || !verifyPassword(parsed.data.password, user.passwordHash)) redirect(`/login/?error=invalid&returnTo=${encodeURIComponent(returnTo)}`);
   const privileged = user.roles.some(({ role }) => role.code === "superadmin" || role.permissions.length > 0);

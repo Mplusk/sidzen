@@ -164,22 +164,23 @@ set_phase preparing
 sql postgres "CREATE DATABASE \"$candidate\" TEMPLATE template0"
 docker exec -i "$db" pg_restore -U 3dprinta --no-owner --no-privileges --exit-on-error -d "$candidate" < "$work/archive/database.dump"
 
-# Apply only repository migrations to the isolated candidate database.
-docker exec -e "SIDZEN_RESTORE_DATABASE=$candidate" 3dprinta-marketplace-worker-1 node -e '
+# Only the disposable migrator needs access to owner credentials and archived
+# secrets. Compare the encryption keys, then migrate only the candidate, with
+# the usual bootstrap seed explicitly bypassed.
+tar -xOzf "$work/archive/configuration.tar.gz" opt/3dprinta/shared/.env.production | \
+  "${compose[@]}" run -T --rm --no-deps -e "SIDZEN_RESTORE_DATABASE=$candidate" --entrypoint node migrate -e '
 const {spawnSync}=require("node:child_process");
-const url=new URL(process.env.DATABASE_URL); url.pathname="/"+process.env.SIDZEN_RESTORE_DATABASE;
+const previous=require("dotenv").parse(require("node:fs").readFileSync(0));
+const a=previous.INTEGRATION_ENCRYPTION_KEY||previous.AUTH_SECRET;
+const b=process.env.INTEGRATION_ENCRYPTION_KEY||process.env.AUTH_SECRET;
+if(!a||!b||a!==b)process.exit(1);
+const target=process.env.SIDZEN_RESTORE_DATABASE;
+if(!URL.canParse(process.env.DATABASE_URL))process.exit(1);
+const url=new URL(process.env.DATABASE_URL);
+if(!/^sidzen_restore_[a-f0-9]{32}$/.test(target)||url.username!=="3dprinta"||url.pathname!=="/3dprinta")process.exit(1);
+url.pathname="/"+target;
 const run=spawnSync("./node_modules/.bin/prisma",["migrate","deploy"],{stdio:"inherit",env:{...process.env,DATABASE_URL:url.toString()}});
 process.exit(run.status ?? 1);'
-
-# The current deployment keeps its infrastructure and encryption keys. A copy
-# made with different keys cannot safely decrypt its stored integration data.
-tar -xOzf "$work/archive/configuration.tar.gz" opt/3dprinta/shared/.env.production | \
-  docker exec -i 3dprinta-marketplace-worker-1 node -e '
-const dotenv=require("dotenv"); let s=""; process.stdin.setEncoding("utf8");
-process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>{
-const previous=dotenv.parse(s); const a=previous.INTEGRATION_ENCRYPTION_KEY||previous.AUTH_SECRET;
-const b=process.env.INTEGRATION_ENCRYPTION_KEY||process.env.AUTH_SECRET;
-if(!a||!b||a!==b)process.exit(1);});'
 
 set_phase maintenance
 update_status running maintenance
@@ -255,6 +256,7 @@ set_phase insufficient_space
 python3 "$release/scripts/check-restore-space.py" files "$work/archive" \
   "$(docker volume inspect -f '{{.Mountpoint}}' 3dprinta_model-files)" \
   "$(docker volume inspect -f '{{.Mountpoint}}' 3dprinta_product-images)"
+docker exec -i "$db" psql -X -U 3dprinta -d "$candidate" -v ON_ERROR_STOP=1 < "$release/scripts/grant-runtime.sql"
 set_phase prepared
 update_status running switching
 terminate_connections

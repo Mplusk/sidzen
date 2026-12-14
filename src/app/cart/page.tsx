@@ -20,7 +20,7 @@ export default async function CartPage({ searchParams }: { searchParams: Promise
   const availableItems = items.filter(item => item.available);
   const subtotal = availableItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
   return <><CartAvailabilityRefresh /><div className="container"><Breadcrumbs items={[{ label: "Корзина" }]} /></div><section className="container shop-page"><h1>Корзина</h1><p className="muted">{items.length ? `${items.length} ${pluralRu(items.length, ["позиция", "позиции", "позиций"])} в корзине` : "Добавьте изделие из каталога."}</p>
-    {params.error && <p className="notice notice--danger" role="alert">Проверьте наличие товара, количество и выбранные параметры.</p>}
+    {params.error && <p className="notice notice--danger" role="alert">{params.error === "rate-limit" ? "Слишком много попыток оформления. Попробуйте через 10 минут." : "Проверьте наличие товара, количество и выбранные параметры."}</p>}
     {pendingOrders.map(order => <section className="admin-card" key={order.id} style={{ marginBottom: 20 }}><h2>Заказ ожидает оплаты</h2><p>Заказ <Link href={`/checkout/success/${order.number}/`}>{order.number}</Link> · {formatPrice(order.total)}</p><ContinuePayment order={order} /></section>)}
     {items.length ? <div className="commerce-grid"><div className="cart-items">{items.map((item) => {
       const image = item.product?.images[0];

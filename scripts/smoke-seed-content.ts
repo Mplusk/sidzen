@@ -18,6 +18,17 @@ const run = (args: string[]) => execFileSync(process.execPath, args, { env, stdi
 try {
   await adminDb.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`);
   run(["node_modules/prisma/build/index.js", "migrate", "deploy"]);
+  const bootstrap = ["node_modules/tsx/dist/cli.mjs", "prisma/seed.ts"];
+  for (const password of ["", "change-me-before-production"]) {
+    assert.throws(() => execFileSync(process.execPath, bootstrap, {
+      env: { ...env, BOOTSTRAP_ADMIN_PASSWORD: password }, stdio: "pipe",
+    }));
+    assert.equal(await db.user.count(), 0);
+  }
+  const customer = await db.user.create({ data: { email: env.BOOTSTRAP_ADMIN_EMAIL, passwordHash: "fixture" } });
+  assert.throws(() => run(bootstrap));
+  assert.equal(await db.userRole.count({ where: { userId: customer.id } }), 0);
+  await db.user.delete({ where: { id: customer.id } });
   run(["node_modules/tsx/dist/cli.mjs", "prisma/seed.ts"]);
 
   // A fresh installation still receives its first owner, access rules and content.

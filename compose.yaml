@@ -1,5 +1,12 @@
 name: 3dprinta
 
+x-runtime: &runtime
+  # Override the owner/bootstrap values inherited from env_file. The separate
+  # migration service keeps the owner URL and never serves requests.
+  DATABASE_URL: ${SIDZEN_RUNTIME_DATABASE_URL:?provision SIDZEN runtime access first}
+  POSTGRES_PASSWORD: ""
+  BOOTSTRAP_ADMIN_PASSWORD: ""
+
 services:
   proxy:
     image: caddy:2-alpine
@@ -58,8 +65,11 @@ services:
       context: .
       target: runner
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     env_file: .env.production
     environment:
+      <<: *runtime
       SHOP_DB_CONNECTION_LIMIT: "6"
     depends_on:
       migrate:
@@ -90,8 +100,11 @@ services:
       context: .
       target: marketplace-worker
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     env_file: .env.production
     environment:
+      <<: *runtime
       MARKETPLACE_APP_URL: http://app:3000
       NODE_OPTIONS: --max-old-space-size=256
       SHOP_DB_CONNECTION_LIMIT: "4"

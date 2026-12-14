@@ -102,7 +102,13 @@ wait_for_health() {
   for attempt in $(seq 1 40); do
     response="$(curl --silent --show-error --fail --max-time 5 "$health_url" 2>/dev/null || true)"
     if [[ "$response" == *'"status":"ok"'* && "$response" == *'"database":"ok"'* ]]; then
-      return 0
+      # Exercise the actual TLS virtual host before committing or pruning the
+      # previous release. Do not follow redirects or depend on external DNS.
+      response="$(curl --silent --fail --noproxy '*' --resolve sidzen.shop:443:127.0.0.1 \
+        --connect-timeout 2 --max-time 5 https://sidzen.shop/api/health/ 2>/dev/null || true)"
+      if [[ "$response" == *'"status":"ok"'* && "$response" == *'"database":"ok"'* ]]; then
+        return 0
+      fi
     fi
     sleep 3
   done
@@ -274,7 +280,7 @@ if ! compose_for "$final_release" up -d --no-build --remove-orphans; then
 fi
 
 if ! wait_for_health; then
-  compose_for "$final_release" logs --tail=200 app >&2 || true
+  compose_for "$final_release" ps >&2 || true
   rollback "health check"
 fi
 
@@ -288,7 +294,7 @@ for attempt in $(seq 1 20); do
   sleep 3
 done
 if [[ "$worker_healthy" != true ]]; then
-  compose_for "$final_release" logs --tail=100 marketplace-worker >&2 || true
+  compose_for "$final_release" ps >&2 || true
   rollback "marketplace worker health check"
 fi
 

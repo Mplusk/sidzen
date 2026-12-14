@@ -34,9 +34,12 @@ import { checkedCdekPoint } from "@/lib/delivery/cdek-points";
 import { z } from "zod";
 import { getYooKassaConfig, yookassaReady } from "@/lib/yookassa/config";
 import { receiptForOrder } from "@/lib/yookassa/receipt";
+import { reserveCheckoutAttempt } from "@/lib/rate-limit";
 
 async function submitOrder(formData: FormData, inline: boolean): Promise<CheckoutActionState> {
+  let releaseAttempt: (() => void) | null = null;
   const fail = (error: string, reference?: string, fields?: Record<string, string[]>) => {
+    releaseAttempt?.();
     if (inline) return { error, reference, fields };
     redirect(`/checkout/?error=${error}${reference ? `&reference=${reference}` : ""}`);
   };
@@ -63,6 +66,10 @@ async function submitOrder(formData: FormData, inline: boolean): Promise<Checkou
   // The old fixed-price CDEK method treated delivery as free; it cannot bypass
   // the new carrier calculation or the buyer's explicit tariff selection.
   if (parsed.data.delivery === "cdek") return fail("delivery");
+  // Both checkout actions share this gate. A rejected quote, changed price
+  // or rolled-back transaction must not cost a buyer an order.
+  releaseAttempt = reserveCheckoutAttempt("order", cart);
+  if (!releaseAttempt) return fail("rate-limit");
   let ozonQuote: OzonQuote | undefined;
   let cdekQuote: CdekQuote | undefined;
   if (isOzon) {
@@ -202,6 +209,8 @@ async function submitOrder(formData: FormData, inline: boolean): Promise<Checkou
       return { order: created, guestGrant };
     });
   } catch (error) {
+    releaseAttempt();
+    releaseAttempt = null;
     await writeDiagnostic("checkout.changed");
     if (error instanceof Error && error.message === "stock-legacy-review") return fail("stock-review");
     if (error instanceof Error && error.message === "fivepost-quote") return fail("fivepost");

@@ -31,6 +31,7 @@ Production-ready SSR интернет-магазин готовых издели
 
 ```bash
 cp .env.example .env
+# Задайте в .env адрес владельца и уникальный BOOTSTRAP_ADMIN_PASSWORD длиной 16–200 символов.
 pnpm install
 pnpm prisma migrate deploy
 pnpm db:seed
