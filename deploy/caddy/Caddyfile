@@ -52,6 +52,7 @@ sidzen.shop {
         request_body @standard {
             max_size 2MiB
         }
+        import /config/sidzen-waf/*.caddy
         reverse_proxy app:3000 {
             header_up X-Sidzen-Client-IP {remote_host}
             header_up -Forwarded

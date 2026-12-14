@@ -15,6 +15,8 @@ jobs:
     # This runner includes PostgreSQL 16; no registry pull/quota is required.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      standalone_waf: ${{ steps.scope.outputs.standalone_waf }}
     env:
       DATABASE_URL: postgresql://build:build@127.0.0.1:5432/build
       AUTH_SECRET: build-only-secret
@@ -23,6 +25,25 @@ jobs:
       NEXT_PUBLIC_SITE_URL: https://sidzen.shop
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # The WAF has its own lifecycle. A shop release recreates the shared
+      # proxy. Skip that release only for a verified, isolated WAF change.
+      - id: scope
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$(git rev-parse HEAD^)" == "$BEFORE" ]] &&
+             ! git diff --quiet "$BEFORE" HEAD -- deploy/crowdsec/ &&
+             git diff --quiet "$BEFORE" HEAD -- . ':!deploy/crowdsec/' ':!.github/workflows/ci.yml' ':!deploy/caddy/Caddyfile' &&
+             { git diff --quiet "$BEFORE" HEAD -- deploy/caddy/Caddyfile ||
+               diff -q <(git show "$BEFORE:deploy/caddy/Caddyfile") <(grep -Fvx '        import /config/sidzen-waf/*.caddy' deploy/caddy/Caddyfile); }; then
+            echo 'standalone_waf=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test the standalone CrowdSec gateway
+        working-directory: deploy/crowdsec/gateway
+        run: go test -count=1 ./...
       - name: Start preinstalled PostgreSQL for isolated QA
         run: |
           sudo systemctl start postgresql.service
@@ -137,7 +158,7 @@ jobs:
   publish:
     name: Publish verified container images
     needs: verify
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.verify.outputs.standalone_waf != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

@@ -1,0 +1,90 @@
+name: sidzen-waf
+x-crowdsec: &crowdsec
+  # Official 1.8.3 linux/amd64 image. Only the setup job has internet access.
+  image: crowdsecurity/crowdsec@sha256:e89986940647f740f7ffd617e2d46d1a4032538bd1a9b3c24c94efb750093bda
+  security_opt: [no-new-privileges:true]
+  cpus: 1.0
+  mem_limit: 640m
+  pids_limit: 128
+
+services:
+  bootstrap:
+    <<: *crowdsec
+    profiles: [setup]
+    networks: [setup]
+    volumes:
+      - config:/etc/crowdsec
+      - data:/var/lib/crowdsec/data
+    secrets: [bouncer_key_sidzen]
+    environment:
+      CUSTOM_HOSTNAME: sidzen-waf
+      TEST_MODE: "true"
+      DISABLE_ONLINE_API: "true"
+      LOCAL_API_URL: http://127.0.0.1:8080
+      COLLECTIONS: crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules crowdsecurity/crs-4.31
+      GOMEMLIMIT: 480MiB
+  engine:
+    <<: *crowdsec
+    networks: [inspection]
+    restart: unless-stopped
+    entrypoint: [crowdsec]
+    command: ["-c", "/etc/crowdsec/config.yaml", "-error"]
+    environment:
+      GOMEMLIMIT: 480MiB
+      GOMAXPROCS: "2"
+    cap_drop: [ALL]
+    volumes:
+      - config:/etc/crowdsec
+      - data:/var/lib/crowdsec/data
+      - ./acquis.yaml:/etc/crowdsec/acquis.d/sidzen.yaml:ro
+      - ./sidzen.yaml:/etc/crowdsec/appsec-configs/sidzen.yaml:ro
+      - ./config.yaml.local:/etc/crowdsec/config.yaml.local:ro
+    logging: {driver: none}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z -w 2 127.0.0.1 7422 && cscli lapi status >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+  gateway:
+    build:
+      context: ./gateway
+      network: none
+    image: sidzen-waf-gateway:local
+    networks:
+      inspection: {}
+      shop:
+        aliases: [sidzen-waf-gateway]
+    secrets: [bouncer_key_sidzen]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    environment:
+      WAF_MODE: ${WAF_MODE:-monitor}
+      GOMEMLIMIT: 144MiB
+      GOMAXPROCS: "2"
+    mem_limit: 224m
+    cpus: 0.6
+    pids_limit: 96
+    logging:
+      driver: local
+      options: {max-size: 1m, max-file: "2"}
+    healthcheck:
+      test: ["CMD", "/gateway", "health"]
+      interval: 10s
+      timeout: 4s
+
+secrets:
+  bouncer_key_sidzen:
+    file: ../bouncer_key_sidzen
+volumes:
+  config: {}
+  data: {}
+networks:
+  setup: {}
+  inspection:
+    internal: true
+  shop:
+    name: ${SHOP_NETWORK:-3dprinta_default}
+    external: true

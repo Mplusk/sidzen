@@ -1,0 +1,24 @@
+# Imported only inside sidzen.shop, after maintenance, edge filters and upload limits.
+@sidzen_protected {
+    not path /api/health /api/health/
+}
+reverse_proxy @sidzen_protected sidzen-waf-gateway:8080 app:3000 {
+    lb_policy first
+    # Passive checks also count interrupted customer uploads as gateway failures.
+    # Select the fallback only after a separate active check fails.
+    health_uri /api/health/
+    health_interval 2s
+    health_timeout 1s
+    lb_try_duration 3500ms
+    lb_try_interval 150ms
+    # Keep Caddy's default retry restrictions for non-idempotent methods.
+    header_up -X-Crowdsec-*
+    header_up X-Sidzen-Client-IP {remote_host}
+    header_up X-Sidzen-HTTP-Protocol {http.request.proto}
+    header_up -Forwarded
+    header_up X-Real-IP {remote_host}
+    transport http {
+        dial_timeout 300ms
+        response_header_timeout 180s
+    }
+}
